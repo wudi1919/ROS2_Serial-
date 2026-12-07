@@ -49,21 +49,17 @@
 ```
 ros2_universal_serial/
 ├── include/ros2_universal_serial/
-│   ├── usart.hpp              # 帧编解码 + 拆帧器 + POD<->字节（不依赖 ROS）
-│   └── pack_node.hpp          # 早期版本的打包节点（保留参考）
+│   └── usart.hpp              # 帧编解码 + 拆帧器 + POD<->字节（不依赖 ROS）
 ├── src/
-│   ├── usart_node.cpp         # ★ 统一框架节点（推荐）
-│   ├── serial_node.cpp        # 早期版本：MessageTx/MessageRx 方案
-│   └── pack_node.cpp          # 早期版本：话题打包
+│   └── usart_node.cpp         # 串口通讯节点
 ├── msg/
-│   ├── MessageTx.msg / MessageRx.msg   # 早期版本的消息
-│   └── SerialStatus.msg                # 运行状态
+│   └── SerialStatus.msg       # 运行状态消息
 ├── config/
-│   ├── usart_packets.yaml     # ★ 包表（主要改这个）
-│   ├── serial_params.yaml     # 早期版本的串口参数
-│   └── pack_topics.yaml       # 早期版本的话题映射
-├── launch/universal_serial.launch.py
-├── tools/test_serial.sh       # 免硬件自测（socat 虚拟串口）
+│   └── usart_packets.yaml     # 包表 + 串口参数（主要改这个）
+├── launch/
+│   └── universal_serial.launch.py
+├── tools/
+│   └── test_serial.sh         # 免硬件自测（socat 虚拟串口）
 ├── package.xml
 └── CMakeLists.txt
 ```

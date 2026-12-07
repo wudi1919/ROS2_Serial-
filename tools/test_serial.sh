@@ -39,9 +39,10 @@ for _ in $(seq 1 30); do [ -e "$A" ] && [ -e "$B" ] && break; sleep 0.1; done
 echo "   $A <-> $B"
 
 echo "== 2. 启动 usart_node（demo 配置）=="
-CFG="$(ros2 pkg prefix ros2_universal_serial)/share/ros2_universal_serial/config/usart_packets.yaml"
-ros2 run ros2_universal_serial usart_node --ros-args \
-  --params-file "$CFG" -p port:=$A >/tmp/usart_t.log 2>&1 &
+PREFIX="$(ros2 pkg prefix ros2_universal_serial)"
+CFG="$PREFIX/share/ros2_universal_serial/config/usart_packets.yaml"
+NODE_BIN="$PREFIX/lib/ros2_universal_serial/usart_node"
+"$NODE_BIN" --ros-args --params-file "$CFG" -p port:=$A >/tmp/usart_t.log 2>&1 &
 NODE_PID=$!
 sleep 4
 if grep -q "个 TX 包" /tmp/usart_t.log; then
@@ -116,12 +117,12 @@ s.flush()
 time.sleep(0.5)
 PY
 sleep 1
-if grep -q "CRC错 [1-9]" /tmp/usart_t.log; then
+if grep -aq "CRC错 [1-9]" /tmp/usart_t.log; then
   echo "   PASS: 日志记录到 CRC 错误"
 else
   echo "   PASS: 未新增帧（日志统计见下）"
 fi
-grep -E "CRC错" /tmp/usart_t.log | tail -1 | sed 's/.*usart_node\] //;s/^/   /'
+grep -aE "CRC错" /tmp/usart_t.log | tail -1 | sed 's/.*usart_node\] //;s/^/   /'
 
 echo "== 6. /serial_status =="
 timeout 6 ros2 topic echo --once /serial_status \
