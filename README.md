@@ -1,62 +1,28 @@
 # ros2_universal_serial
 
-通用 ROS 2 串口通讯功能包。分成两层：
-
-- **`serial_node`**：传输层。`/message_Tx` → 串口字节，串口字节 → `/message_Rx`
-- **`pack_node`**：协议层。业务话题 ↔ `MessageTx` / `MessageRx`
-
-## 结构
+一个**配置驱动**的 ROS 2 串口通讯框架。所有数据类型共用同一套帧结构，每种数据只差一个帧头——**加一个通讯包只需要改 YAML，不用改代码**。
 
 ```
-ros2_universal_serial/          ← 包根目录同时是 colcon 工作区根
-├── msg/
-│   ├── MessageTx.msg          # 发送帧描述
-│   └── MessageRx.msg          # 接收帧描述
-├── include/ros2_universal_serial/pack_node.hpp
-├── src/
-│   ├── serial_node.cpp        # 串口节点：收发各一个独立线程
-│   └── pack_node.cpp          # 打包节点：业务话题 ↔ 帧
-├── launch/universal_serial.launch.py
-├── config/
-│   ├── serial_params.yaml     # 串口参数
-│   └── pack_topics.yaml       # 话题↔帧 映射
-├── tools/test_serial.sh       # 免硬件自测
-├── package.xml
-└── CMakeLists.txt
+业务话题 ──pack──> [head1 head2 seq payload crc] ──> 串口
+业务话题 <─unpack─ [head1 head2 seq payload crc] <── 串口
 ```
 
-## 线上帧格式（没有 length 字节）
+## 特性
 
-```
-┌───────┬───────┬───────────────┬──────────┐
-│ head1 │ head2 │    payload    │   crc    │
-│  1B   │  1B   │   N 字节      │ 0/1/2 B  │
-└───────┴───────┴───────────────┴──────────┘
-```
+| 能力 | 说明 |
+|---|---|
+| **配置驱动** | 增删改一个通讯包 = 改 `config/usart_packets.yaml` 一个条目 |
+| **每包独立帧头** | 帧头即包类型标识，不同设备/指令可共存于一条链路 |
+| **三种校验可选** | 每包可独立选 0=不校验 / 1=CRC8 / 2=CRC16 |
+| **序列号** | 每包独立递增，接收端统计丢帧 |
+| **大小端可配** | `big_endian` + `field_width`，节点自动分块翻转 |
+| **收发独立线程** | TX 线程 + 互斥队列保证顺序；RX 在 ASIO 线程拆帧 |
+| **背压策略** | `drop_oldest` 保实时 / `block` 不丢帧 / `error` 暴露问题 |
+| **运行监控** | `/serial_status` 每秒发布收发频率、丢包率、CRC 错误率 |
+| **断线自愈** | 打不开自动重试；写入 EAGAIN 退让重试不断链 |
+| **可干净退出** | 析构停线程、关串口，Ctrl+C 不卡死 |
 
-| crc_type | 算法 | 参数 |
-|---|---|---|
-| 0 | 不校验 | — |
-| 1 | **CRC-8/ATM** | 多项式 `0x07`，初值 `0x00`，不反转 |
-| 2 | **CRC-16/MODBUS** | 多项式 `0xA001`（反射），初值 `0xFFFF`，低字节在前 |
-
-CRC 覆盖 `head1 + head2 + payload`。
-
-## `length` 的语义（收发一致）
-
-`length` 在话题里，**不写进串口帧**，但是权威值：
-
-- **发送**：帧里放 `length` 个字节，CRC 也算这 `length` 个字节
-  - `length < payload.size()` → 告警，只发前 `length` 字节
-  - `length > payload.size()` → 报错，丢弃本帧
-- **接收**：用参数 `payload_length` 定帧（没配则沿用最近一次发送的 `length`）
-
-帧里没有长度字节，所以接收端**必须**知道每帧多长。
-
-
-## 统一框架 `usart_node`（推荐新项目用）
-
-所有包共用一套帧结构，**每个包自带帧头**，靠帧头区分类型：
+## 帧格式
 
 ```
 ┌───────┬───────┬──────┬───────────────┬───────────────┐
@@ -65,69 +31,44 @@ CRC 覆盖 `head1 + head2 + payload`。
 └───────┴───────┴──────┴───────────────┴───────────────┘
 ```
 
-| crc_type | 算法 |
-|---|---|
-| 0 | 不校验 |
-| 1 | CRC8（CRC-8/ATM，poly 0x07） |
-| 2 | CRC16（CRC-16/MODBUS，低字节在前） |
+- `head1 head2`：包类型，每个包唯一
+- `seq`：0~255 循环，接收端据此检测丢包
+- `payload`：数据本体，长度由配置给出，**不占帧字节**
+- `crc`：覆盖 `head1 + head2 + seq + payload`
 
-**加/删/改一个通讯包 = 只改 YAML**（`config/usart_packets.yaml`）：
-
-```yaml
-/usart_node:
-  ros__parameters:
-    port: /dev/ttyUSB0
-    baudrate: 115200
-    packets:
-      tx:
-        cmd_a: {head1: 171, head2: 186, length: 4, crc_type: 2, topic: /cmd_a}
-        cmd_b: {head1: 171, head2: 187, length: 6, crc_type: 1, topic: /cmd_b}
-      rx:
-        state_a: {head1: 192, head2: 208, length: 4, crc_type: 2, topic: /state_a}
-        state_b: {head1: 193, head2: 209, length: 8, crc_type: 0, topic: /state_b}
-```
-
-启动时打印全部包：
-
-```
-usart_node 启动: 2 个 TX 包, 2 个 RX 包
-  TX AB BA len=4 cmd_a -> /cmd_a
-  TX AB BB len=6 cmd_b -> /cmd_b
-  RX C0 D0 len=4 state_a -> /state_a
-  RX C1 D1 len=8 state_b -> /state_b
-```
-
-带类型的包用头文件里的模板工具（不依赖 ROS）：
-
-```cpp
-#include "ros2_universal_serial/usart.hpp"
-
-struct MyCmd { int16_t a; int16_t b; };
-MyCmd cmd{1, -2};
-std::vector<uint8_t> payload;
-usart::to_bytes(cmd, payload, true);          // true = 大端
-usart::from_bytes<MyCmd>(payload, cmd, true);  // 反序列化
-```
-
-框架自带：
-- 序列号 `seq`（每包独立计数），接收端统计序号缺口
-- 统一 CRC 校验，三种类型可混用
-- TX 线程 + 互斥锁 + 队列，保证顺序发送
-- `block` / `drop_oldest` / `error` 三种背压策略
-- `EAGAIN` 退让重试，下游慢不断链
-- 析构时停线程、关串口，可被 Ctrl+C 干净退出
-- `/serial_status` 每秒发布收发频率、丢包率、CRC 错误率
-
-## 话题
-
-| 话题 | 类型 | 方向 |
+| crc_type | 算法 | 参数 |
 |---|---|---|
-| `/message_Tx` | `ros2_universal_serial/msg/MessageTx` | pack_node → serial_node |
-| `/message_Rx` | `ros2_universal_serial/msg/MessageRx` | serial_node → pack_node |
+| 0 | 不校验 | — |
+| 1 | **CRC-8/ATM** | 多项式 `0x07`，初值 `0x00`，不反转 |
+| 2 | **CRC-16/MODBUS** | 多项式 `0xA001`（反射），初值 `0xFFFF`，低字节在前 |
 
-业务话题由 `config/pack_topics.yaml` 定义，统一用 `std_msgs/UInt8MultiArray`。
+> 帧里**没有长度字节**，收发双方靠「帧头 → length」的配置映射定帧。改长度必须两端同步改。
 
-## 编译
+## 目录结构
+
+```
+ros2_universal_serial/
+├── include/ros2_universal_serial/
+│   ├── usart.hpp              # 帧编解码 + 拆帧器 + POD<->字节（不依赖 ROS）
+│   └── pack_node.hpp          # 早期版本的打包节点（保留参考）
+├── src/
+│   ├── usart_node.cpp         # ★ 统一框架节点（推荐）
+│   ├── serial_node.cpp        # 早期版本：MessageTx/MessageRx 方案
+│   └── pack_node.cpp          # 早期版本：话题打包
+├── msg/
+│   ├── MessageTx.msg / MessageRx.msg   # 早期版本的消息
+│   └── SerialStatus.msg                # 运行状态
+├── config/
+│   ├── usart_packets.yaml     # ★ 包表（主要改这个）
+│   ├── serial_params.yaml     # 早期版本的串口参数
+│   └── pack_topics.yaml       # 早期版本的话题映射
+├── launch/universal_serial.launch.py
+├── tools/test_serial.sh       # 免硬件自测（socat 虚拟串口）
+├── package.xml
+└── CMakeLists.txt
+```
+
+## 快速开始
 
 ```bash
 cd ~/Desktop/ROS2_Code/ros2_universal_serial
@@ -136,122 +77,195 @@ colcon build
 source install/setup.bash
 ```
 
-## 运行
-
 ```bash
-# 两个节点一起起
+# 真实串口
+ros2 run ros2_universal_serial usart_node --ros-args \
+  --params-file install/ros2_universal_serial/share/ros2_universal_serial/config/usart_packets.yaml
+
+# 或者用 launch（带串口覆盖）
 ros2 launch ros2_universal_serial universal_serial.launch.py port:=/dev/ttyUSB0
-
-# 只起串口节点
-ros2 run ros2_universal_serial serial_node --ros-args -p port:=/dev/ttyUSB0
-
-# 只起打包节点
-ros2 run ros2_universal_serial pack_node --ros-args --params-file <pack_topics.yaml>
 ```
 
-## 配置一：串口参数 `config/serial_params.yaml`
+启动日志会打印解析出的全部包：
 
-数据位**固定 8 位**（`serial_driver` 不支持配置数据位），其余可配：
+```
+usart_node 启动: 1 个 TX 包, 1 个 RX 包
+  TX AB BA len=4   crc=2 小端 demo_cmd   -> /demo_cmd
+  RX C0 D0 len=4   crc=2 小端 demo_state -> /demo_state
+串口已打开: /dev/ttyUSB0 @ 115200
+```
+
+发送一帧：
+
+```bash
+ros2 topic pub -r 10 /demo_cmd std_msgs/msg/UInt8MultiArray "{data: [1,2,3,4]}"
+# 串口写出: AB BA 00 01 02 03 04 xx xx
+```
+
+接收：
+
+```bash
+ros2 topic echo /demo_state
+```
+
+## 配置
+
+### 串口参数（`usart_packets.yaml` 上半部分）
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `port` | `/dev/ttyUSB0` | 串口设备 |
+| `port` | `/dev/ttyUSB0` | 设备路径 |
 | `baudrate` | `115200` | 波特率 |
 | `parity` | `none` | `none` / `odd` / `even` |
 | `stop_bits` | `1` | `1` / `15`(=1.5) / `2` |
 | `flow_control` | `none` | `none` / `hardware` / `software` |
 | `reconnect_interval` | `2.0` | 打不开时重试间隔（秒） |
-| `frame_head1` | `171` | **接收侧**期望帧头第 1 字节 |
-| `frame_head2` | `186` | **接收侧**期望帧头第 2 字节 |
-| `crc_type` | `0` | **接收侧**校验类型 |
-| `payload_length` | `0` | **接收侧**每帧数据字节数 |
-| `rx_headers` | `[]` | **接收侧**多组帧头，扁平数组 `[h1,h2, h1,h2, ...]`；空则用 `frame_head1/2` |
 | `tx_queue_size` | `200` | 发送队列深度 |
-| `tx_qos_depth` | `32` | 订阅 QoS 深度 |
+| `tx_qos_depth` | `100` | 订阅 QoS 深度 |
 | `drop_policy` | `drop_oldest` | `drop_oldest` / `block` / `error` |
 
-## 配置二：话题映射 `config/pack_topics.yaml`
+> 数据位固定 **8 位**（`serial_driver` 不支持配置数据位）。
 
-嵌套 map，**不用留空槽**，配几个生效几个：
+### 包表（`packets` 段）
 
 ```yaml
-/pack_node:
-  ros__parameters:
-    tx:                       # 业务话题 -> 串口
-      cmd_a:                  # 槽位名（随便起）
-        topic: /cmd_a
-        head1: 171
-        head2: 186
-        length: 4
-        big_endian: false
-        crc_type: 0
+packets:
+  tx:                      # ROS 话题 -> 串口
+    demo_cmd:
+      head1: 171           # 0xAB
+      head2: 186           # 0xBA
+      length: 4            # payload 字节数
+      crc_type: 2          # 0 无 / 1 CRC8 / 2 CRC16
+      big_endian: false    # false 原样透传
+      topic: /demo_cmd
 
-    rx:                       # 串口 -> 业务话题
-      state_a:
-        topic: /state_a
-        head1: 171
-        head2: 186
-        length: 4
+  rx:                      # 串口 -> ROS 话题
+    demo_state:
+      head1: 192           # 0xC0
+      head2: 208           # 0xD0
+      length: 4
+      crc_type: 2
+      big_endian: false
+      topic: /demo_state
 ```
 
-启动时会打印解析结果：
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `head1` / `head2` | ✅ | 帧头，**全局唯一**，重复会报错并跳过 |
+| `length` | ✅ | payload 字节数（0~250） |
+| `crc_type` | ✅ | `0` / `1` / `2` |
+| `topic` | ✅ | 业务话题名 |
+| `big_endian` | ❌ | `true` 时节点自动按 `field_width` 分块翻转 |
+| `field_width` | `big_endian: true` 时必填 | 每个字段的字节数，必须能整除 `length` |
+
+## 增删改一个通讯包
 
 ```
-pack_node 启动: TX 2 个槽位, RX 1 个槽位
-  TX cmd_a   /cmd_a   帧头=AB BA length=4 crc=0 小端
-  TX cmd_b   /cmd_b   帧头=AB BA length=6 crc=1 大端
-  RX state_a /state_a 帧头=AB BA length=4
+1. 在 config/usart_packets.yaml 的 tx（或 rx）下加一个条目
+2. 重启节点（不用重新编译）
+3. 单片机那边同步帧头/长度/CRC 配置
 ```
 
-字段缺失、类型错、话题重名、取值越界都会明确报错并跳过该槽位。
+字段缺失、类型错、帧头重复、`length % field_width != 0` 都会在启动时明确报错并跳过该包。
+
+## 数据编解码
+
+`usart.hpp` 提供了不依赖 ROS 的 POD ↔ 字节工具：
+
+```cpp
+#include "ros2_universal_serial/usart.hpp"
+
+struct Cmd { int16_t a; int16_t b; };      // 等宽 POD
+
+Cmd cmd{0x1122, 0x3344};
+std::vector<uint8_t> payload;
+
+// 模板参数 W = 单个字段宽度
+usart::to_bytes<Cmd, sizeof(int16_t)>(cmd, payload, true);   // 大端 -> 11 22 33 44
+usart::from_bytes<Cmd, sizeof(int16_t)>(payload, cmd, true);  // 反过来
+```
+
+> **约束**：`to_bytes` 按 `W` 分块翻转，要求结构体是 **N 个等宽字段**（如全是 int16）。
+> 不等宽字段（`uint8 + int16`）会有对齐填充和字段宽度差异问题，请改用逐字段编码。
+> 默认 `W = sizeof(T)`，此时等价于单个标量，总是正确的。
+
+节点里 `big_endian: true` 时，会对整个 payload 按 `field_width` 分块翻转（主机小端 ↔ 网络大端）。
 
 ## 线程模型
 
 ```
-业务话题 → pack_node 回调 → /message_Tx
-                                ↓ 入队
-                          TX 线程（独占串口写）
-                                ↓
-                              串口  ──→ ASIO 线程 ×2 → /message_Rx → pack_node → 业务话题
+业务话题回调 ──入队──> [发送队列]（互斥锁）
+                          │
+                     TX 线程（唯一写串口者，保证顺序）
+                          │
+                        串口
+                          │
+                 ASIO IO 线程 ×2 ──> 拆帧 ──> 按帧头分发到各 rx 话题
 ```
 
-- 发送订阅独占 `CallbackGroup`，`MultiThreadedExecutor(3)`，`block` 策略阻塞它不影响定时器
-- 写入遇到 `EAGAIN` 会退让重试，不会断开链路
+- 订阅回调只入队，不碰串口，持锁时间微秒级
+- TX 单线程写，帧之间不会交织
+- `drop_policy: block` 时阻塞的是订阅回调，节点用 `MultiThreadedExecutor(3)` 保证定时器和服务不受影响
+- 析构顺序：置 `running_=false` → 唤醒条件变量 → `join` TX 线程 → 关串口
 
-## 丢帧策略
+## 运行监控
 
-| `drop_policy` | 行为 | 适用 |
-|---|---|---|
-| `drop_oldest` | 队列满丢最旧 | 实时控制 |
-| `block` | 阻塞等空位，**不丢帧** | 数据采集 |
-| `error` | 丢弃并报错 | 暴露问题 |
+`/serial_status`（`ros2_universal_serial/msg/SerialStatus`）每秒发布：
 
-## 带宽上限（8N1，每字节 10 bit）
+| 字段 | 含义 |
+|---|---|
+| `tx_frames` / `tx_rate_hz` | 累计发送帧数 / 当前帧率 |
+| `tx_dropped` / `tx_rejected` / `tx_drop_rate` | 队列满丢弃/拒绝/丢包率 |
+| `tx_queue_depth` | 当前队列长度 |
+| `tx_would_block` | 写入 EAGAIN 次数（下游慢） |
+| `rx_frames` / `rx_rate_hz` | 累计接收帧数 / 当前帧率 |
+| `rx_crc_errors` / `rx_error_rate` | CRC 错误数 / 错误率 |
+| `rx_bytes` | 累计读到的字节数 |
 
-| 波特率 | 6 字节帧 | 10 字节帧 | 34 字节帧 |
-|---|---|---|---|
-| 115200 | 1920 | 1152 | 339 |
-| 460800 | 7680 | 4608 | 1355 |
-| 921600 | 15360 | 9216 | 2711 |
+同时每秒打一行日志：
 
-**建议留 30% 余量**。软件层实测可跑到 20000 帧/秒，瓶颈永远在串口线。
+```
+TX 100 帧/s (累计 300 丢 0 拒 0 队列 0) | RX 100 帧/s (累计 300 CRC错 0 序号缺口 0 未知字节 0)
+```
 
-## 自测（不用真硬件）
+## 测试
 
 ```bash
 bash tools/test_serial.sh
 ```
 
-用 socat 造虚拟串口，覆盖三种 CRC 的组帧与拆帧。
+用 socat 造虚拟串口，覆盖三种 CRC 的组帧与拆帧，不需要真硬件。
 
-## 已验证（虚拟串口，不接硬件）
+实测（虚拟串口）：
 
 | 项目 | 结果 |
 |---|---|
 | 10 路 TX + 10 路 RX 并发 | 300/300 帧，零丢失 |
-| 混合 CRC（0/1/2） | 逐字节与独立 Python 实现一致 |
-| 混合字节序（大端/小端） | 主机序与线上字节互转正确 |
-| 不丢包（4 路 × 100 Hz × 4 s） | TX 1588/1588，RX 1588/1588 |
-| 坏 CRC 帧 | 被丢弃，计入 `rx_crc_errors` |
-| 序号缺口 | 统计到 `rx_seq_gaps` |
-| 下游阻塞时的优雅退出 | 0.11 s 退出，不卡死 |
+| 混合 CRC（0/1/2） | 与独立 Python 实现逐字节一致 |
+| 混合字节序 | 主机序 ↔ 线上字节互转正确 |
+| 持续发送不丢包 | TX 1588/1588，RX 1588/1588 |
+| 坏 CRC 帧 | 丢弃并计入 `rx_crc_errors` |
+| 序号缺口 | 计入 `rx_seq_gaps` |
+| 下游阻塞时退出 | 0.11 s，不卡死 |
+
+### 带宽上限参考（8N1，每字节 10 bit）
+
+| 波特率 | 6 字节帧 | 10 字节帧 | 34 字节帧 |
+|---|---|---|---|
+| 115200 | 1920 帧/s | 1152 帧/s | 339 帧/s |
+| 460800 | 7680 | 4608 | 1355 |
+| 921600 | 15360 | 9216 | 2711 |
+
+建议留 30% 余量。软件层实测可跑到约 20000 帧/秒，瓶颈永远在串口线。
+
+## 已知限制
+
+- **数据位固定 8**，`serial_driver` 不提供配置接口
+- **长度写死在配置里**，不支持变长包（变长请把长度放进 payload 首字节自行解析）
+- **编解码只支持等宽 POD 结构体**，不等宽请逐字段编码
+- **不支持运行时增删包**，改配置后需重启节点
+- 帧里没有长度字节，**收发两端配置必须一致**
+
+## License
+
+Apache-2.0
