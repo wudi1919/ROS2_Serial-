@@ -1,0 +1,44 @@
+# =============================================================================
+# pack_node 配置：业务话题 <-> 串口帧
+#
+# 结构是嵌套 map，不用扁平数组，**不用留空槽**：
+#   配几个槽位就生效几个，代码按实际数量遍历。
+#
+# 每个 TX 槽位 6 个字段：
+#   topic      业务话题名（字符串）
+#   head1      帧头第 1 字节（0~255，十进制）
+#   head2      帧头第 2 字节
+#   length     每帧数据字节数（不含帧头）
+#   big_endian true=大端 false=小端
+#   crc_type   0=不校验 1=CRC8 2=CRC16
+#
+# 每个 RX 槽位 4 个字段：topic / head1 / head2 / length
+# =============================================================================
+
+/pack_node:
+  ros__parameters:
+    # ---------------- 下行：业务话题 -> 串口 ----------------
+    tx:
+      cmd_a:
+        topic: /cmd_a
+        head1: 171
+        head2: 186
+        length: 4
+        big_endian: false
+        crc_type: 0
+
+      cmd_b:
+        topic: /cmd_b
+        head1: 171
+        head2: 186
+        length: 6
+        big_endian: true
+        crc_type: 1
+
+    # ---------------- 上行：串口 -> 业务话题 ----------------
+    rx:
+      state_a:
+        topic: /state_a
+        head1: 171
+        head2: 186
+        length: 4

@@ -1,0 +1,62 @@
+# =============================================================================
+# usart_node 配置：每个包自带帧头
+#
+#   帧: [head1][head2][seq][payload(length)][crc]
+#   crc_type: 0=不校验  1=CRC8(CRC-8/ATM)  2=CRC16(CRC-16/MODBUS)
+#
+# 加/删/改一个通讯包 = 只改这里的一行（帧头 + 长度 + 话题）
+# 帧头必须唯一，重复会报错并跳过
+# =============================================================================
+
+/usart_node:
+  ros__parameters:
+    # ---------------- 串口 ----------------
+    port: /dev/ttyUSB0
+    baudrate: 115200
+    parity: none              # none / odd / even
+    stop_bits: 1              # 1 / 15(=1.5) / 2
+    flow_control: none        # none / hardware / software
+    reconnect_interval: 2.0
+
+    # ---------------- 发送并发 ----------------
+    tx_queue_size: 200
+    tx_qos_depth: 100
+    drop_policy: drop_oldest  # drop_oldest / block / error
+
+    # ---------------- 包表 ----------------
+    packets:
+      # ROS 话题 -> 串口
+      tx:
+        cmd_a:
+          head1: 171          # 0xAB
+          head2: 186          # 0xBA
+          length: 4           # payload 字节数
+          crc_type: 2         # 2 = CRC16
+          big_endian: true    # 大端上线（节点按 field_width 分块翻转）
+          field_width: 2      # 每个字段 2 字节（int16）
+          topic: /cmd_a
+        cmd_b:
+          head1: 171
+          head2: 187
+          length: 6
+          crc_type: 1         # 1 = CRC8
+          big_endian: false   # 小端，原样透传
+          topic: /cmd_b
+
+      # 串口 -> ROS 话题
+      rx:
+        state_a:
+          head1: 192          # 0xC0
+          head2: 208          # 0xD0
+          length: 4
+          crc_type: 2
+          big_endian: true    # 收到的数据按大端解析，翻回主机序
+          field_width: 2
+          topic: /state_a
+        state_b:
+          head1: 193          # 0xC1
+          head2: 209          # 0xD1
+          length: 8
+          crc_type: 0         # 0 = 不校验
+          big_endian: false
+          topic: /state_b
