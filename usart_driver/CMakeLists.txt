@@ -25,6 +25,10 @@ add_executable(codec_node src/codec_node.cpp)
 ament_target_dependencies(codec_node rclcpp usart_interfaces)
 target_link_libraries(codec_node usart_codec::usart_codec yaml-cpp)
 
-install(TARGETS uart_node codec_node DESTINATION lib/${PROJECT_NAME})
+# 可选：速度保护
+add_executable(cmd_vel_guard src/cmd_vel_guard.cpp)
+ament_target_dependencies(cmd_vel_guard rclcpp geometry_msgs)
+
+install(TARGETS uart_node codec_node cmd_vel_guard DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
 ament_package()

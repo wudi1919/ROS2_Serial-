@@ -139,6 +139,20 @@ private:
         return false;
       }
       if (item["qos_depth"]) {p.qos_depth = item["qos_depth"].as<size_t>();}
+      if (p.qos_depth < 1 || p.qos_depth > 1000) {
+        err = "packet " + p.name + ".qos_depth=" + std::to_string(p.qos_depth) +
+          " 超出范围 [1, 1000]";
+        return false;
+      }
+      if (p.topic.empty() || p.topic[0] != '/') {
+        err = "packet " + p.name + ".topic=\"" + p.topic +
+          "\" 必须是以 / 开头的绝对话题名";
+        return false;
+      }
+      if (p.name.empty()) {
+        err = "packet name 不能为空";
+        return false;
+      }
 
       if (ids.count(p.id)) {
         err = "packet id " + std::to_string(p.id) + " 重复：" +

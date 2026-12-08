@@ -17,7 +17,7 @@
 | **`usart_transport`** | 串口打开 / 读写 / 关闭（termios） | — | ❌ |
 | **`usart_interfaces`** | `PacketTx` / `PacketRx` 消息 | — | ✅ |
 | **`usart_codec`** | 消息 ↔ payload 编解码 + 注册表 | rclcpp, geometry_msgs, std_msgs | ✅ |
-| **`usart_driver`** | 两个节点（串口层 + 业务层）、配置、launch | 上面全部 | ✅ |
+| **`usart_driver`** | 两/三个节点（串口层、业务层、可选速度保护）、配置、launch | 上面全部 | ✅ |
 
 依赖方向是单向的：
 
@@ -179,7 +179,15 @@ ros2 run usart_driver uart_node --ros-args \
 [FATAL] 配置加载失败: codec "TwistCodec" 未注册，已注册：BytesCodec TwistCodec
 [FATAL] 配置加载失败: packet id 65 重复：cmd_vel 与 cmd_vel2
 [FATAL] 配置加载失败: crc.type=crc32 只支持 none/crc8_atm/crc16_modbus/crc8_dallas
+[FATAL] 配置加载失败: serial.baudrate=12345 不支持，可选：9600/19200/.../921600
+[FATAL] 配置加载失败: protocol.max_payload=300 超出范围 [1, 250]
+[FATAL] 配置加载失败: threads.executor=0 超出范围 [1, 8]
+[FATAL] 配置加载失败: packet a.topic="cmd_vel" 必须是以 / 开头的绝对话题名
+[FATAL] 配置加载失败: packet a.qos_depth=0 超出范围 [1, 1000]
 ```
+
+校验项：波特率白名单、停止位 1/2、校验位 none/odd/even、`reconnect_interval` 有限数、
+`max_payload` 1~250、队列容量 1~100000、执行器 1~8、`qos_depth` 1~1000、话题必须绝对路径。
 
 ## 内置 Codec
 
@@ -259,6 +267,52 @@ void ensure_builtin_registered()
 - 关闭顺序：置停止位 → 唤醒队列 → 关串口 → join 线程
 
 实测退出耗时 **0.12 秒**。
+
+## 单元测试
+
+纯字节级测试，不依赖 ROS / 串口 / 硬件：
+
+```bash
+colcon test --packages-select usart_crc usart_protocol usart_codec
+colcon test-result --verbose
+# Summary: 29 tests, 0 errors, 0 failures
+```
+
+| 包 | 用例 | 覆盖 |
+|---|---|---|
+| `usart_crc` | 8 | 三种算法与独立参照实现对比、空输入、长度表、字符串映射 |
+| `usart_protocol` | 12 | 往返、粘包、半包、逐字节、垃圾前置重同步、CRC 错恢复、版本不符、超长 LEN、四种 CRC、payload-only 范围、空 payload、reset |
+| `usart_codec` | 6 | Twist 字节布局（偏移+字节序）、往返、长度错误拒绝、BytesCodec、注册表 |
+
+> 测试用**独立实现**算 CRC 做参照，不是拿库的结果验证自己。
+
+## 安全保护（可选）
+
+机器人场景建议开启 `cmd_vel_guard`：
+
+```
+/cmd_vel (Twist) ──限幅/超时零速──> /cmd_vel_safe ──> codec_node ──> 串口
+```
+
+```bash
+ros2 launch usart_driver universal_serial.launch.py safety:=true
+```
+
+同时把 `codec.yaml` 里 cmd_vel 的 topic 改成 `/cmd_vel_safe`。
+
+| 保护 | 参数 | 默认 |
+|---|---|---|
+| 速度限幅 | `max_linear_x` / `max_linear_y` / `max_angular_z` | 1.0 / 1.0 / 3.0 |
+| 超时零速 | `cmd_timeout` | 0.5 s（0=关闭） |
+| 零速心跳 | `zero_resend_period` | 0.5 s |
+
+实测：
+
+```
+下发 vx=5.0 vy=-7.0 wz=9.0  ->  (1.0, -1.0, 3.0)     限幅 PASS
+下发 vx=0.5                 ->  (0.5, 0.0, 0.0)      透传 PASS
+静默 1.5 秒                  ->  收到 3 个零速帧       超时 PASS
+```
 
 ## 测试
 

@@ -20,4 +20,12 @@ ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME})
 ament_export_dependencies(rclcpp std_msgs geometry_msgs)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_codec test/test_codec.cpp)
+  target_link_libraries(test_codec usart_codec)
+  ament_target_dependencies(test_codec rclcpp std_msgs geometry_msgs)
+endif()
+
 ament_package()

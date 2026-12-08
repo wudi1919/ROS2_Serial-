@@ -32,6 +32,19 @@ struct Frame
   std::vector<uint8_t> payload;
 };
 
-// SOF VERSION ID SEQ LEN
+// 帧头固定布局：SOF VERSION ID SEQ LEN
+inline constexpr size_t kOffsetSof = 0;
+inline constexpr size_t kOffsetVersion = 1;
+inline constexpr size_t kOffsetId = 2;
+inline constexpr size_t kOffsetSeq = 3;
+inline constexpr size_t kOffsetLen = 4;
 inline constexpr size_t kHeaderSize = 5;
+
+static_assert(kOffsetSof == 0, "SOF 必须在第 0 字节");
+static_assert(kOffsetVersion == 1, "VERSION 必须在第 1 字节");
+static_assert(kOffsetId == 2, "ID 必须在第 2 字节");
+static_assert(kOffsetSeq == 3, "SEQ 必须在第 3 字节");
+static_assert(kOffsetLen == 4, "LEN 必须在第 4 字节");
+static_assert(kHeaderSize == 5, "帧头必须是 5 字节");
+static_assert(sizeof(uint8_t) == 1, "uint8_t 必须是 1 字节");
 }

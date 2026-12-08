@@ -33,6 +33,38 @@
 namespace usart_driver
 {
 
+namespace
+{
+// 把"取值必须合法"的错误统一成可读的字符串
+bool fail(std::string & err, const std::string & msg)
+{
+  err = msg;
+  return false;
+}
+
+bool check_int_range(const char * name, long v, long lo, long hi, std::string & err)
+{
+  if (v < lo || v > hi) {
+    return fail(err, std::string(name) + "=" + std::to_string(v) +
+           " 超出范围 [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+  }
+  return true;
+}
+
+bool check_finite_range(const char * name, double v, double lo, double hi,
+  std::string & err)
+{
+  if (!std::isfinite(v)) {
+    return fail(err, std::string(name) + " 必须是有限数（NaN/inf 不允许）");
+  }
+  if (v < lo || v > hi) {
+    return fail(err, std::string(name) + "=" + std::to_string(v) +
+           " 超出范围 [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+  }
+  return true;
+}
+}  // namespace
+
 using PacketTx = usart_interfaces::msg::PacketTx;
 using PacketRx = usart_interfaces::msg::PacketRx;
 
@@ -298,8 +330,45 @@ private:
       }
     }
 
-    if (tx_capacity_ == 0) {err = "queues.tx_capacity 必须 > 0"; return false;}
-    if (rx_capacity_ == 0) {err = "queues.rx_capacity 必须 > 0"; return false;}
+    return validate(err);
+  }
+
+  // 逐项校验，报错信息带取值范围
+  bool validate(std::string & err) const
+  {
+    static const int kBauds[] = {9600, 19200, 38400, 57600, 115200,
+      230400, 460800, 921600};
+    bool baud_ok = false;
+    for (int b : kBauds) {
+      if (serial_cfg_.baudrate == b) {baud_ok = true; break;}
+    }
+    if (!baud_ok) {
+      return fail(err, "serial.baudrate=" + std::to_string(serial_cfg_.baudrate) +
+             " 不支持，可选：9600/19200/38400/57600/115200/230400/460800/921600");
+    }
+    if (serial_cfg_.stop_bits != 1 && serial_cfg_.stop_bits != 2) {
+      return fail(err, "serial.stop_bits=" + std::to_string(serial_cfg_.stop_bits) +
+             " 只支持 1 或 2");
+    }
+    if (serial_cfg_.parity != "none" && serial_cfg_.parity != "odd" &&
+      serial_cfg_.parity != "even")
+    {
+      return fail(err, "serial.parity=" + serial_cfg_.parity +
+             " 只支持 none/odd/even");
+    }
+    if (!check_finite_range("serial.reconnect_interval",
+        serial_cfg_.reconnect_interval, 0.0, 3600.0, err)) {return false;}
+
+    if (!check_int_range("protocol.max_payload",
+        static_cast<long>(proto_cfg_.max_payload), 1, 250, err)) {return false;}
+
+    if (!check_int_range("queues.tx_capacity",
+        static_cast<long>(tx_capacity_), 1, 100000, err)) {return false;}
+    if (!check_int_range("queues.rx_capacity",
+        static_cast<long>(rx_capacity_), 1, 100000, err)) {return false;}
+    if (!check_int_range("threads.executor", executor_threads_, 1, 8, err)) {
+      return false;
+    }
     return true;
   }
 

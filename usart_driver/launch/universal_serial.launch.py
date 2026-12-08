@@ -13,6 +13,7 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
+from launch.conditions import IfCondition
 from launch_ros.actions import Node
 
 
@@ -32,7 +33,15 @@ def _nodes(context):
     if baudrate:
         uart_params['baudrate'] = int(baudrate)
 
+    guard_cfg = (LaunchConfiguration('guard_config').perform(context)
+                 or os.path.join(share, 'config', 'cmd_vel_guard.yaml'))
+    safety = LaunchConfiguration('safety').perform(context)
+
     return [
+        Node(package='usart_driver', executable='cmd_vel_guard',
+             name='cmd_vel_guard', output='screen',
+             parameters=[guard_cfg],
+             condition=IfCondition(safety)),
         Node(package='usart_driver', executable='uart_node',
              name='uart_node', output='screen', parameters=[uart_params]),
         Node(package='usart_driver', executable='codec_node',
@@ -47,6 +56,10 @@ def generate_launch_description():
                               description='串口层配置，留空用包内默认'),
         DeclareLaunchArgument('codec_config', default_value='',
                               description='业务层配置，留空用包内默认'),
+        DeclareLaunchArgument('guard_config', default_value='',
+                              description='速度保护配置，留空用包内默认'),
+        DeclareLaunchArgument('safety', default_value='false',
+                              description='是否启动 cmd_vel_guard（速度保护）'),
         DeclareLaunchArgument('device', default_value='',
                               description='串口设备，留空用 YAML 里的值'),
         DeclareLaunchArgument('baudrate', default_value='',
