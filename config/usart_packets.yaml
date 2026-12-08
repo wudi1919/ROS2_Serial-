@@ -12,7 +12,10 @@
 #   head1/head2  包类型标识，每个包必须不同
 #   seq          序列号 0~255 循环，接收端据此统计丢包
 #   payload      数据本体，长度由本文件的 length 指定（不占帧字节）
-#   crc          crc_type: 0=不校验 1=CRC8 2=CRC16
+#   crc          crc_type: 0=不校验
+#                         1=CRC8 / ATM          poly 0x07   init 0x00  不反转
+#                         2=CRC16 / MODBUS      poly 0xA001 反射, init 0xFFFF, 低字节在前
+#                         3=CRC8 / Dallas-Maxim poly 0x31 反射(0x8C), init 0x00
 #
 # 增删改一个包：在下面 tx/rx 里加/删/改一个条目即可，不用改代码。
 # =============================================================================
@@ -40,7 +43,7 @@
           head1: 171          # 0xAB
           head2: 186          # 0xBA
           length: 4           # payload 字节数（两个 int16）
-          crc_type: 2         # CRC16
+          crc_type: 2         # 2 = CRC16/MODBUS
           big_endian: false   # false=小端（原样透传）
           topic: /demo_cmd    # 订阅这个业务话题
 

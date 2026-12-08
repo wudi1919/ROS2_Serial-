@@ -36,11 +36,21 @@
 - `payload`：数据本体，长度由配置给出，**不占帧字节**
 - `crc`：覆盖 `head1 + head2 + seq + payload`
 
-| crc_type | 算法 | 参数 |
-|---|---|---|
-| 0 | 不校验 | — |
-| 1 | **CRC-8/ATM** | 多项式 `0x07`，初值 `0x00`，不反转 |
-| 2 | **CRC-16/MODBUS** | 多项式 `0xA001`（反射），初值 `0xFFFF`，低字节在前 |
+| crc_type | 算法 | 参数 | CRC 字节数 |
+|---|---|---|---|
+| 0 | 不校验 | — | 0 |
+| 1 | **CRC-8/ATM** | 多项式 `0x07`，初值 `0x00`，不反转 | 1 |
+| 2 | **CRC-16/MODBUS** | 多项式 `0xA001`（反射），初值 `0xFFFF`，低字节在前 | 2 |
+| 3 | **CRC-8/Dallas-Maxim** | 多项式 `0x31`（反射形式 `0x8C`），初值 `0x00` | 1 |
+
+四种都已实测（同一 payload 的 CRC 字节各不相同）：
+
+```
+crc_type=0  无校验              C0 50 00 11 22 33 44
+crc_type=1  CRC8/ATM            C0 50 00 11 22 33 44 DE
+crc_type=2  CRC16/MODBUS        C0 50 00 11 22 33 44 66 A9
+crc_type=3  CRC8/Dallas-Maxim   C0 50 00 11 22 33 44 4D
+```
 
 > 帧里**没有长度字节**，收发双方靠「帧头 → length」的配置映射定帧。改长度必须两端同步改。
 
@@ -149,7 +159,7 @@ packets:
 |---|---|---|
 | `head1` / `head2` | ✅ | 帧头，**全局唯一**，重复会报错并跳过 |
 | `length` | ✅ | payload 字节数（0~250） |
-| `crc_type` | ✅ | `0` / `1` / `2` |
+| `crc_type` | ✅ | `0` / `1` / `2` / `3` |
 | `topic` | ✅ | 业务话题名 |
 | `big_endian` | ❌ | `true` 时节点自动按 `field_width` 分块翻转 |
 | `field_width` | `big_endian: true` 时必填 | 每个字段的字节数，必须能整除 `length` |

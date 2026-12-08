@@ -12,11 +12,11 @@
 //   - head1/head2 : 包类型标识，每个包可以不同（不同设备/不同指令共存）
 //   - seq         : 序列号 0~255 循环，接收端据此检测丢包
 //   - length      : 由配置给出，不占帧字节
-//   - crc         : crc_type 决定
+//   - crc         : crc_type 决定（CRC 覆盖 head1 + head2 + seq + payload）
 //                     0 = 不校验
-//                     1 = CRC8（CRC-8/ATM，poly 0x07，init 0x00）
-//                     2 = CRC16（CRC-16/MODBUS，低字节在前）
-//                   CRC 覆盖 head1 + head2 + seq + payload
+//                     1 = CRC8  / ATM          poly 0x07  init 0x00  不反转
+//                     2 = CRC16 / MODBUS       poly 0xA001(反射) init 0xFFFF 低字节在前
+//                     3 = CRC8  / Dallas-Maxim poly 0x31(反射 0x8C) init 0x00
 //
 //   总帧长 = 2(头) + 1(seq) + length + 2(crc)
 // =============================================================================
@@ -66,9 +66,23 @@ inline uint8_t crc8(const uint8_t * data, size_t n)
   return crc;
 }
 
+// CRC-8/Dallas-Maxim：poly 0x31（反射形式 0x8C），init 0x00
+inline uint8_t crc8_dallas(const uint8_t * data, size_t n)
+{
+  uint8_t crc = 0x00;
+  for (size_t i = 0; i < n; ++i) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; ++b) {
+      crc = (crc & 1) ? static_cast<uint8_t>((crc >> 1) ^ 0x8C)
+                      : static_cast<uint8_t>(crc >> 1);
+    }
+  }
+  return crc;
+}
+
 inline size_t crc_len_of(uint8_t crc_type)
 {
-  return (crc_type == 1) ? 1 : (crc_type == 2 ? 2 : 0);
+  return (crc_type == 1 || crc_type == 3) ? 1 : (crc_type == 2 ? 2 : 0);
 }
 
 inline uint16_t crc16(const uint8_t * data, size_t n)
@@ -112,6 +126,8 @@ inline std::vector<uint8_t> encode_frame(
 
   if (crc_type == 1) {
     f.push_back(crc8(f.data(), f.size()));
+  } else if (crc_type == 3) {
+    f.push_back(crc8_dallas(f.data(), f.size()));
   } else if (crc_type == 2) {
     const uint16_t c = crc16(f.data(), f.size());
     f.push_back(static_cast<uint8_t>(c & 0xFF));
@@ -175,6 +191,9 @@ public:
       bool crc_ok = true;
       if (ct == 1) {
         crc_ok = (crc8(&buf_[i], kHeaderLen + plen) == buf_[i + kHeaderLen + plen]);
+      } else if (ct == 3) {
+        crc_ok = (crc8_dallas(&buf_[i], kHeaderLen + plen) ==
+          buf_[i + kHeaderLen + plen]);
       } else if (ct == 2) {
         const uint16_t want =
           static_cast<uint16_t>(buf_[i + kHeaderLen + plen]) |

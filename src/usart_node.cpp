@@ -251,8 +251,10 @@ private:
         continue;
       }
       if (!field_u8(fields, "crc_type", crc_type, who)) {continue;}
-      if (crc_type > 2) {
-        RCLCPP_ERROR(get_logger(), "%s.crc_type=%u 只支持 0/1/2", who.c_str(), crc_type);
+      if (crc_type > 3) {
+        RCLCPP_ERROR(
+          get_logger(), "%s.crc_type=%u 只支持 0/1/2/3 "
+          "(0=无 1=CRC8/ATM 2=CRC16/MODBUS 3=CRC8/Dallas)", who.c_str(), crc_type);
         continue;
       }
       big_endian = field_bool(fields, "big_endian", who);
