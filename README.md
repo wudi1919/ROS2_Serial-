@@ -3,9 +3,11 @@
 一个**配置驱动**的 ROS 2 串口通讯框架。所有数据类型共用同一套帧结构，每种数据只差一个帧头——**加一个通讯包只需要改 YAML，不用改代码**。
 
 ```
-业务话题 ──pack──> [head1 head2 seq payload crc] ──> 串口
-业务话题 <─unpack─ [head1 head2 seq payload crc] <── 串口
+业务话题 ──pack──> [head][len?][seq?][payload][crc][end?] ──> 串口
+业务话题 <─unpack─ [head][len?][seq?][payload][crc][end?] <── 串口
 ```
+
+帧里放什么、什么顺序、校验用什么，全在 YAML 里配。
 
 ## 特性
 
@@ -13,10 +15,12 @@
 |---|---|
 | **配置驱动** | 增删改一个通讯包 = 改 `config/usart_packets.yaml` 一个条目 |
 | **每包独立帧头** | 帧头即包类型标识，不同设备/指令可共存于一条链路 |
-| **三种校验可选** | 每包可独立选 0=不校验 / 1=CRC8 / 2=CRC16 |
+| **帧信封可配** | `len` / `seq` 开关与顺序、可选帧尾，能逐字节复现别的协议 |
+| **四种校验可选** | `0` 无 / `1` CRC8-ATM / `2` CRC16-MODBUS / `3` CRC8-Dallas，每包独立 |
+| **校验范围可选** | `crc_range: all` 整帧 / `payload` 只算 payload |
 | **序列号** | 每包独立递增，接收端统计丢帧 |
 | **大小端可配** | `big_endian` + `field_width`，节点自动分块翻转 |
-| **收发独立线程** | TX 线程 + 互斥队列保证顺序；RX 在 ASIO 线程拆帧 |
+| **线程数可配** | `threads.executor` / `threads.io` / `threads.tx`，12~16 线程按需 |
 | **背压策略** | `drop_oldest` 保实时 / `block` 不丢帧 / `error` 暴露问题 |
 | **运行监控** | `/serial_status` 每秒发布收发频率、丢包率、CRC 错误率 |
 | **断线自愈** | 打不开自动重试；写入 EAGAIN 退让重试不断链 |
@@ -162,6 +166,12 @@ ros2 topic echo /demo_state
       order: seq_len          # 两者都开时谁在前：seq_len | len_seq
       tx_end: 0               # 发送帧尾，0=不加；非0=CRC 后追加该字节
       rx_end: 0               # 接收帧尾，0=不要求；非0=必须以该字节结尾
+
+    # ---------------- 线程 ----------------
+    threads:
+      executor: 3             # ROS 执行器线程数（1=单线程，接近传统节点）
+      io: 2                   # 串口异步 IO 线程数
+      tx: true                # true=独立 TX 线程+队列；false=回调内直接写
 
     # ---------------- 发送队列 ----------------
     tx_queue_size: 200        # 队列深度
@@ -395,6 +405,31 @@ bash tools/test_serial.sh
 | 序号缺口 | 计入 `rx_seq_gaps` |
 | 下游阻塞时退出 | 0.11 s，不卡死 |
 
+### 线程配置实测
+
+| 配置 | 进程线程数 | 收发 |
+|---|---|---|
+| `executor=3 io=2 tx=true`（默认） | 16 | ✅ |
+| `executor=1 io=1 tx=true` | 13 | ✅ |
+| `executor=1 io=1 tx=false` | 12 | ✅ |
+
+> 纯 ROS 节点基线 11 个线程（DDS 内部占大头），业务线程实际只有 1~5 个。
+
+### 端到端：兼容 408lib/ROS_Bridge
+
+用对方仓库自带的 `pty_sim.py` 当 STM32 模拟器，虚拟串口跑通完整链路
+（`usart_node` + `examples/twist_adapter`）：
+
+```
+帧格式      FC 41 0C sn <3×float32> crc8(payload) FD   逐字节一致
+速度下发    vx=+0.50 wz=+1.20  ->  模拟器 CMD  vx=+0.500 wz=+1.200
+限幅        vx=+5.00 wz=+9.00  ->  限幅为     vx=+1.000 wz=+3.000
+超时零速    停发 cmd_vel 0.5s  ->  自动连续下发 ZERO 帧
+任务回传    模拟器 20 帧        ->  /task_status 收到 20 帧，内容正确
+```
+
+模拟器自己做的 CRC 与帧尾校验全部通过。
+
 ### 带宽上限参考（8N1，每字节 10 bit）
 
 | 波特率 | 6 字节帧 | 10 字节帧 | 34 字节帧 |
@@ -411,7 +446,9 @@ bash tools/test_serial.sh
 - **长度写死在配置里**，不支持变长包（变长请把长度放进 payload 首字节自行解析）
 - **编解码只支持等宽 POD 结构体**，不等宽请逐字段编码
 - **不支持运行时增删包**，改配置后需重启节点
-- 帧里没有长度字节，**收发两端配置必须一致**
+- 帧里默认没有长度字节，**收发两端配置必须一致**
+- `threads.executor: 1` 时 `drop_policy: block` 会卡住看门狗定时器，不建议同用
+- `threads.tx: false` 时发送会阻塞 ROS 回调（与原版节点同样的取舍）
 
 ## License
 
