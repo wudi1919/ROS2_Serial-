@@ -85,9 +85,12 @@ ros2_universal_serial/
 ├── msg/
 │   └── SerialStatus.msg       # 运行状态消息
 ├── config/
-│   └── usart_packets.yaml     # 包表 + 串口参数（主要改这个）
+│   ├── usart_packets.yaml     # 包表 + 串口参数（主要改这个）
+│   └── ros_bridge_compat.yaml # 兼容 408lib/ROS_Bridge 的协议配置
 ├── launch/
 │   └── universal_serial.launch.py
+├── examples/
+│   └── twist_adapter/         # 接入 408lib/ROS_Bridge 的适配节点示例
 ├── tools/
 │   └── test_serial.sh         # 免硬件自测（socat 虚拟串口）
 ├── package.xml
@@ -260,6 +263,22 @@ ros2 topic echo /demo_state
 我们生成: FC 41 0C 00 00 00 00 3F 00 00 00 00 9A 99 99 3F 0F FD
 他们期望: FC 41 0C 00 00 00 00 3F 00 00 00 00 9A 99 99 3F 0F FD
 结果: 完全一致
+```
+
+### 完整替换示例
+
+`examples/twist_adapter/` 里有一个可直接用的适配节点，把 `/cmd_vel`（Twist）
+转成字节、把字节转回 `TaskStatus`，并带限幅和超时零速保护。
+
+用法见 [examples/twist_adapter/README.md](examples/twist_adapter/README.md)。
+
+实测（用对方仓库的 `pty_sim.py` 当 STM32 模拟器）：
+
+```
+Twist vx=+0.50 wz=+1.20  ->  模拟器收到 CMD vx=+0.500 wz=+1.200
+Twist vx=+5.00 wz=+9.00  ->  限幅为 vx=+1.000 wz=+3.000
+停发 cmd_vel 0.5s 后      ->  自动连续下发 ZERO 帧
+模拟器回传 20 帧 task     ->  /task_status 收到 20 帧，内容正确
 ```
 
 ## 增删改一个通讯包

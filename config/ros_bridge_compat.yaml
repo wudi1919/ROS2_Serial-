@@ -1,0 +1,53 @@
+# =============================================================================
+# 兼容 408lib/ROS_Bridge 的协议配置
+#
+# 线协议（与他们 serial_driver 完全一致）：
+#   PC -> STM32:  FC 41 <len> <seq> <3×float32 LE> <crc8(payload)> FD
+#   STM32 -> PC:  EC 42 <len> <seq> <task_id u16,status,code> <crc8(payload)> ED
+#
+# 配合 examples/twist_adapter 的 bridge_adapt 节点使用
+# =============================================================================
+
+/usart_node:
+  ros__parameters:
+    port: /dev/ttyACM0        # 他们默认用 ttyACM0
+    baudrate: 921600          # 他们默认 921600；虚拟串口测试时可改 115200
+    parity: none
+    stop_bits: 1
+    flow_control: none
+    reconnect_interval: 2.0
+
+    # ---------------- 帧信封 ----------------
+    frame:
+      seq: true               # 带序列号
+      len: true               # 带长度字节
+      order: len_seq          # 顺序：len 在 seq 前
+      tx_end: 253             # 0xFD  PC -> STM32
+      rx_end: 237             # 0xED  STM32 -> PC
+
+    # ---------------- 发送队列 ----------------
+    tx_queue_size: 200
+    tx_qos_depth: 100
+    drop_policy: drop_oldest
+
+    # ---------------- 包表 ----------------
+    packets:
+      tx:
+        velocity:
+          head1: 252          # 0xFC
+          head2: 65           # 0x41 = type
+          length: 12          # 3 × float32
+          crc_type: 3         # CRC8 Dallas/Maxim
+          crc_range: payload  # 只算 payload
+          big_endian: false
+          topic: /cmd_vel_bytes
+
+      rx:
+        task_status:
+          head1: 236          # 0xEC
+          head2: 66           # 0x42 = type
+          length: 4           # task_id(u16) + status(u8) + result_code(u8)
+          crc_type: 3
+          crc_range: payload
+          big_endian: false
+          topic: /task_status_bytes
