@@ -17,6 +17,8 @@
   <!-- ROS 2 基础 -->
   <depend>rclcpp</depend>
   <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
 
   <!-- 串口通讯依赖（官方 transport_drivers） -->

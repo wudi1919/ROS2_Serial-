@@ -1,0 +1,60 @@
+# =============================================================================
+# 分层架构配置（serial_driver_node）
+#
+#   SubscriberManager -> TxBuffer -> TX线程 -> ProtocolManager -> SerialPort
+#   SerialPort -> RX线程 -> ProtocolManager -> RxBuffer -> PublisherManager
+#
+# 帧结构: SOF | VERSION | ID | SEQ | LEN | PAYLOAD | CRC
+# =============================================================================
+
+serial_driver:
+  # ---------------- 串口 ----------------
+  serial:
+    device: /dev/ttyUSB0
+    baudrate: 115200
+    parity: none
+    stop_bits: 1
+    reconnect_interval: 2.0
+
+  # ---------------- 协议 ----------------
+  protocol:
+    sof: 0xAA
+    version: 0x01
+    max_payload: 250
+    crc:
+      type: crc8_atm        # none / crc8_atm / crc16_modbus / crc8_dallas
+      range: all            # all / payload
+
+  # ---------------- 队列 / 线程 ----------------
+  queues:
+    tx_capacity: 200
+    rx_capacity: 200
+  threads:
+    executor: 3
+
+  # ---------------- 包表 ----------------
+  packets:
+    - name: cmd_vel
+      id: 0x41
+      direction: tx
+      topic: /cmd_vel
+      codec: CmdVelCodec    # 3 × float32 小端，12 字节
+      policy: latest
+
+    - name: odom
+      id: 0x42
+      direction: rx
+      topic: /odom
+      codec: OdomCodec      # x,y,yaw,vx,wz 各 float32，20 字节
+
+    - name: imu
+      id: 0x43
+      direction: rx
+      topic: /imu/data
+      codec: ImuCodec       # 6 × float32，24 字节
+
+    - name: joint_state
+      id: 0x44
+      direction: rx
+      topic: /joint_states
+      codec: JointStateCodec # 6 × float32，24 字节
