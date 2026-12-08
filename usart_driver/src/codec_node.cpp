@@ -7,6 +7,8 @@
 //   业务话题 <─codec.decode── /packet_rx
 // =============================================================================
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -78,6 +80,7 @@ public:
             out.id = id;
             out.payload = codec->encode(msg);
             tx_pub_->publish(out);
+            ++tx_frames_;
           });
         ++n_tx;
       } else {
@@ -90,6 +93,9 @@ public:
         rx_routes_[p.id] = std::move(r);
       }
     }
+
+    stat_timer_ = create_wall_timer(
+      std::chrono::seconds(1), [this]() {report();});
 
     RCLCPP_INFO(get_logger(), "codec_node 启动: %zu TX 包, %zu RX 包", n_tx, n_rx);
     for (const auto & p : packets_) {
@@ -180,25 +186,50 @@ private:
     return true;
   }
 
+  void report()
+  {
+    const uint64_t tx = tx_frames_.load();
+    const uint64_t rx = rx_frames_.load();
+    const uint64_t unk = rx_unknown_id_.load();
+    const uint64_t dec = rx_decode_errors_.load();
+    if (tx == 0 && rx == 0 && unk == 0 && dec == 0) {return;}    // 静默时不刷屏
+
+    RCLCPP_INFO(
+      get_logger(),
+      "TX %lu 帧 (编码失败 %lu) | RX %lu 帧 (未知ID %lu 解码失败 %lu)",
+      static_cast<unsigned long>(tx),
+      static_cast<unsigned long>(tx_encode_errors_.load()),
+      static_cast<unsigned long>(rx),
+      static_cast<unsigned long>(unk),
+      static_cast<unsigned long>(dec));
+  }
+
   void on_rx(const PacketRx & m)
   {
     auto it = rx_routes_.find(m.id);
     if (it == rx_routes_.end()) {
+      ++rx_unknown_id_;
       RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000, "收到未配置/非接收方向的 ID=0x%02X", m.id);
+        get_logger(), *get_clock(), 2000, "收到未配置的 ID=0x%02X（%zu 字节）",
+        m.id, m.payload.size());
       return;
     }
     auto msg = it->second.codec->decode(m.payload);
     if (!msg) {
+      ++rx_decode_errors_;
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000, "ID=0x%02X 解码失败（%zu 字节）",
         m.id, m.payload.size());
       return;
     }
     it->second.codec->publish(it->second.pub, msg);
+    ++rx_frames_;
   }
 
   std::vector<PacketConfig> packets_;
+  rclcpp::TimerBase::SharedPtr stat_timer_;
+  std::atomic<uint64_t> tx_frames_{0}, tx_encode_errors_{0};
+  std::atomic<uint64_t> rx_frames_{0}, rx_unknown_id_{0}, rx_decode_errors_{0};
   std::map<uint8_t, Route> tx_routes_;      // 发送方向：话题 -> 串口
   std::map<uint8_t, Route> rx_routes_;      // 接收方向：串口 -> 话题
   rclcpp::Publisher<PacketTx>::SharedPtr tx_pub_;
