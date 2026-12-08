@@ -91,7 +91,7 @@ class UsartNode : public rclcpp::Node
 {
 public:
   explicit UsartNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
-  : rclcpp::Node("usart_node", options), ctx_(2), drv_(ctx_)
+  : rclcpp::Node("usart_node", options)
   {
     // ---------------- 串口 ----------------
     port_name_ = get_parameter_or<std::string>("port", "/dev/ttyUSB0");
@@ -120,9 +120,19 @@ public:
     if (policy == "block") {drop_policy_ = DropPolicy::kBlock;}
     else if (policy == "error") {drop_policy_ = DropPolicy::kError;}
 
+    // ---------------- 线程配置 ----------------
+    io_threads_ = std::max(1, static_cast<int>(
+      get_parameter_or<int>("threads.io", 2)));
+    use_tx_thread_ = get_parameter_or<bool>("threads.tx", true);
+    (void)get_parameter_or<int>("threads.executor", 3);   // main 里读
+
+    ctx_ = std::make_unique<drivers::common::IoContext>(
+      static_cast<size_t>(io_threads_));
+    drv_ = std::make_unique<drivers::serial_driver::SerialDriver>(*ctx_);
+
     drivers::serial_driver::SerialPortConfig cfg(
       static_cast<uint32_t>(baud_), to_flow(flow), to_parity(parity), to_stop(stop_bits));
-    drv_.init_port(port_name_, cfg);
+    drv_->init_port(port_name_, cfg);
 
     status_pub_ = create_publisher<Status>("serial_status", 10);
 
@@ -132,7 +142,14 @@ public:
 
     // ---------------- 线程 ----------------
     running_.store(true);
-    tx_thread_ = std::thread([this]() {tx_loop();});
+    if (use_tx_thread_) {
+      tx_thread_ = std::thread([this]() {tx_loop();});
+    } else if (drop_policy_ == DropPolicy::kBlock) {
+      RCLCPP_WARN(
+        get_logger(),
+        "threads.tx=false 时 block 策略无意义（写操作就在回调里），已按 drop_oldest 处理");
+      drop_policy_ = DropPolicy::kDropOldest;
+    }
 
     // ---------------- 串口打开 ----------------
     last_attempt_ = std::chrono::steady_clock::now() -
@@ -154,7 +171,7 @@ public:
     cv_.notify_all();
     space_cv_.notify_all();
     if (tx_thread_.joinable()) {tx_thread_.join();}
-    if (drv_.port()) {drv_.port()->close();}
+    if (drv_ && drv_->port()) {drv_->port()->close();}
   }
 
 private:
@@ -355,9 +372,10 @@ private:
     parser_.set_envelope(rx_env_);
 
     RCLCPP_INFO(
-      get_logger(), "usart_node 启动: %zu 个 TX 包, %zu 个 RX 包 | 信封: "
-      "seq=%s len=%s order=%s tx_end=0x%02X rx_end=0x%02X",
-      tx_packets_.size(), rx_packets_.size(),
+      get_logger(), "usart_node 启动: %zu 个 TX 包, %zu 个 RX 包 | "
+      "线程: io=%d tx=%s | 信封: seq=%s len=%s order=%s tx_end=0x%02X rx_end=0x%02X",
+      tx_packets_.size(), rx_packets_.size(), io_threads_,
+      use_tx_thread_ ? "独立" : "回调内",
       tx_env_.has_seq ? "有" : "无", tx_env_.has_len ? "有" : "无",
       tx_env_.len_first ? "len,seq" : "seq,len",
       tx_env_.end_byte, rx_env_.end_byte);
@@ -411,6 +429,10 @@ private:
 
   void enqueue(usart::Frame f)
   {
+    if (!use_tx_thread_) {
+      write_frame(f);            // 无 TX 线程：在回调线程里直接写
+      return;
+    }
     {
       std::unique_lock<std::mutex> lk(mtx_);
       if (drop_policy_ == DropPolicy::kBlock) {
@@ -450,7 +472,7 @@ private:
 
   void write_frame(const usart::Frame & f)
   {
-    if (!drv_.port()->is_open()) {return;}
+    if (!drv_->port()->is_open()) {return;}
     auto bytes = usart::encode_frame(
       f.head1, f.head2, f.seq, f.payload, f.crc_type, f.crc_range, tx_env_);
     size_t off = 0;
@@ -461,7 +483,7 @@ private:
       std::vector<uint8_t> chunk(bytes.begin() + static_cast<long>(off), bytes.end());
       size_t n = 0;
       try {
-        n = drv_.port()->send(chunk);
+        n = drv_->port()->send(chunk);
       } catch (const std::system_error & e) {
         const int ev = e.code().value();
         if (ev == EAGAIN || ev == EWOULDBLOCK) {
@@ -470,11 +492,11 @@ private:
           continue;
         }
         RCLCPP_ERROR(get_logger(), "写入异常: %s", e.what());
-        drv_.port()->close();
+        drv_->port()->close();
         return;
       } catch (const std::exception & e) {
         RCLCPP_ERROR(get_logger(), "写入异常: %s", e.what());
-        drv_.port()->close();
+        drv_->port()->close();
         return;
       }
       if (n == 0) {return;}
@@ -486,7 +508,7 @@ private:
   // ========================= 接收 =========================
   void try_open()
   {
-    if (drv_.port()->is_open()) {return;}
+    if (drv_->port()->is_open()) {return;}
     const auto now = std::chrono::steady_clock::now();
     if (std::chrono::duration<double>(now - last_attempt_).count() <
       reconnect_interval_)
@@ -495,7 +517,7 @@ private:
     }
     last_attempt_ = now;
     try {
-      drv_.port()->open();
+      drv_->port()->open();
     } catch (const std::exception & e) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 5000, "打开 %s 失败: %s",
@@ -509,7 +531,7 @@ private:
 
   void arm_receive()
   {
-    drv_.port()->async_receive(
+    drv_->port()->async_receive(
       [this](std::vector<uint8_t> & buf, const size_t & n) {on_rx(buf, n);});
   }
 
@@ -592,8 +614,8 @@ private:
   }
 
   // ========================= 成员 =========================
-  drivers::common::IoContext ctx_;
-  drivers::serial_driver::SerialDriver drv_;
+  std::unique_ptr<drivers::common::IoContext> ctx_;
+  std::unique_ptr<drivers::serial_driver::SerialDriver> drv_;
   usart::Parser parser_;
 
   std::vector<TxPacket> tx_packets_;
@@ -607,6 +629,8 @@ private:
 
   std::thread tx_thread_;
   std::atomic<bool> running_{false};
+  bool use_tx_thread_{true};
+  int io_threads_{2};
   std::mutex mtx_;
   std::condition_variable cv_;
   std::condition_variable space_cv_;
@@ -634,9 +658,18 @@ int main(int argc, char ** argv)
   options.automatically_declare_parameters_from_overrides(true);
 
   auto node = std::make_shared<UsartNode>(options);
-  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 3);
-  executor.add_node(node);
-  executor.spin();
+
+  const int exec_threads = node->get_parameter_or<int>("threads.executor", 3);
+
+  if (exec_threads <= 1) {
+    // 单线程执行器：行为接近原版 serial_driver_node
+    rclcpp::spin(node);
+  } else {
+    rclcpp::executors::MultiThreadedExecutor executor(
+      rclcpp::ExecutorOptions(), static_cast<size_t>(exec_threads));
+    executor.add_node(node);
+    executor.spin();
+  }
   rclcpp::shutdown();
   return 0;
 }

@@ -206,6 +206,9 @@ ros2 topic echo /demo_state
 | `frame.order` | `seq_len` | `seq_len` / `len_seq` |
 | `frame.tx_end` | `0` | 发送帧尾字节，`0` = 不加 |
 | `frame.rx_end` | `0` | 接收帧尾字节，`0` = 不要求 |
+| `threads.executor` | `3` | ROS 执行器线程数；`1` 时行为接近传统节点 |
+| `threads.io` | `2` | 串口异步 IO 线程数 |
+| `threads.tx` | `true` | `true`=独立 TX 线程+队列；`false`=回调内直接写 |
 | `tx_queue_size` | `200` | 发送队列深度 |
 | `tx_qos_depth` | `100` | 订阅 QoS 深度 |
 | `drop_policy` | `drop_oldest` | `drop_oldest` / `block` / `error` |
@@ -314,7 +317,28 @@ usart::from_bytes<Cmd, sizeof(int16_t)>(payload, cmd, true);  // 反过来
 
 节点里 `big_endian: true` 时，会对整个 payload 按 `field_width` 分块翻转（主机小端 ↔ 网络大端）。
 
-## 线程模型
+## 线程模型（可配置）
+
+| 配置 | 默认 | 线程数（实测） | 说明 |
+|---|---|---|---|
+| `threads.executor` | `3` | 执行器 3 个 | `1` 时退化为单线程，接近传统节点 |
+| `threads.io` | `2` | ASIO 2 个 | 串口异步读 |
+| `threads.tx` | `true` | TX 1 个 | `false` 时在回调里直接写 |
+
+实测三种组合（同一台机器，含 DDS 内部线程）：
+
+| 配置 | 进程线程数 | 收发 |
+|---|---|---|
+| 默认 `executor=3 io=2 tx=独立` | **16** | ✅ |
+| `executor=1 io=1 tx=独立` | **13** | ✅ |
+| `executor=1 io=1 tx=回调内` | **12** | ✅ |
+
+> 纯 ROS 节点基线是 11 个（DDS 内部线程占绝大多数），所以业务线程实际只有 1~5 个。
+>
+> ⚠️ `threads.executor: 1` + `drop_policy: block` 会卡住看门狗定时器，不建议同时用。
+> ⚠️ `threads.tx: false` 时 `block` 策略无意义（写就在回调里），节点会自动降级为 `drop_oldest` 并告警。
+
+### 数据流
 
 ```
 业务话题回调 ──入队──> [发送队列]（互斥锁）
