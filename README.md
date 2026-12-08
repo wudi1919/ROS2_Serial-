@@ -89,12 +89,9 @@ ros2_universal_serial/
 ├── msg/
 │   └── SerialStatus.msg       # 运行状态消息
 ├── config/
-│   ├── usart_packets.yaml     # 包表 + 串口参数（主要改这个）
-│   └── ros_bridge_compat.yaml # 兼容 408lib/ROS_Bridge 的协议配置
+│   └── usart_packets.yaml     # 包表 + 串口参数（主要改这个）
 ├── launch/
 │   └── universal_serial.launch.py
-├── examples/
-│   └── twist_adapter/         # 接入 408lib/ROS_Bridge 的适配节点示例
 ├── tools/
 │   └── test_serial.sh         # 免硬件自测（socat 虚拟串口）
 ├── package.xml
@@ -244,55 +241,44 @@ ros2 topic echo /demo_state
 3. **帧头全局唯一**：`tx` 和 `rx` 加起来不能重复，否则启动时报错并跳过该包。
 4. **`crc_range` 默认是 `all`**：如果对端只算 payload，必须显式写 `crc_range: payload`，否则 CRC 对不上。
 
-## 兼容其它协议（示例：408lib/ROS_Bridge）
+## 兼容其它固定格式协议
 
-调整 `frame` 与包字段，可以逐字节复现别的协议。例如 `FC 41 <len> <seq> <payload> <crc8(payload)> FD`：
+帧信封的几个开关（`seq` / `len` / `order` / `tx_end` / `rx_end` / `crc_range`）
+可以拼出大多数"定长帧 + 校验"的线协议。例如某协议要求：
+
+```
+[head][type][len][seq][payload][crc8(payload)][end]
+```
+
+配置成：
 
 ```yaml
-/usart_node:
-  ros__parameters:
-    port: /dev/ttyUSB0
-    baudrate: 115200
-    frame:
-      seq: true
-      len: true
-      order: len_seq        # 他们 len 在前
-      tx_end: 253           # 0xFD
-      rx_end: 237           # 0xED
-    packets:
-      tx:
-        velocity:
-          head1: 252        # 0xFC
-          head2: 65         # 0x41
-          length: 12        # 3 × float32
-          crc_type: 3       # Dallas/Maxim
-          crc_range: payload # 只算 payload
-          topic: /cmd_vel_bytes
+frame:
+  seq: true
+  len: true
+  order: len_seq          # len 在 seq 前面
+  tx_end: 253             # 0xFD
+  rx_end: 237             # 0xED
+
+packets:
+  tx:
+    a_packet:
+      head1: 252          # 0xFC
+      head2: 65           # 0x41（当 type 用）
+      length: 12
+      crc_type: 3         # CRC8/Dallas
+      crc_range: payload  # 只算 payload
+      topic: /a_packet
 ```
 
-实测（vx=0.5, vy=0, wz=1.2）：
+生成的帧：
 
 ```
-我们生成: FC 41 0C 00 00 00 00 3F 00 00 00 00 9A 99 99 3F 0F FD
-他们期望: FC 41 0C 00 00 00 00 3F 00 00 00 00 9A 99 99 3F 0F FD
-结果: 完全一致
+FC 41 0C 00 <12 字节 payload> <crc8(payload)> FD
 ```
 
-### 完整替换示例
-
-`examples/twist_adapter/` 里有一个可直接用的适配节点，把 `/cmd_vel`（Twist）
-转成字节、把字节转回 `TaskStatus`，并带限幅和超时零速保护。
-
-用法见 [examples/twist_adapter/README.md](examples/twist_adapter/README.md)。
-
-实测（用对方仓库的 `pty_sim.py` 当 STM32 模拟器）：
-
-```
-Twist vx=+0.50 wz=+1.20  ->  模拟器收到 CMD vx=+0.500 wz=+1.200
-Twist vx=+5.00 wz=+9.00  ->  限幅为 vx=+1.000 wz=+3.000
-停发 cmd_vel 0.5s 后      ->  自动连续下发 ZERO 帧
-模拟器回传 20 帧 task     ->  /task_status 收到 20 帧，内容正确
-```
+> 只要协议是「定长 payload + 可选 len/seq + 可选帧尾 + CRC」，就能靠配置复现，
+> 不需要改代码。变长 payload、分包、重传这类协议需要业务层自己实现。
 
 ## 增删改一个通讯包
 
@@ -415,20 +401,19 @@ bash tools/test_serial.sh
 
 > 纯 ROS 节点基线 11 个线程（DDS 内部占大头），业务线程实际只有 1~5 个。
 
-### 端到端：兼容 408lib/ROS_Bridge
+### 端到端实测
 
-用对方仓库自带的 `pty_sim.py` 当 STM32 模拟器，虚拟串口跑通完整链路
-（`usart_node` + `examples/twist_adapter`）：
+用第三方 STM32 模拟器（PTY）验证完整链路：
 
 ```
-帧格式      FC 41 0C sn <3×float32> crc8(payload) FD   逐字节一致
-速度下发    vx=+0.50 wz=+1.20  ->  模拟器 CMD  vx=+0.500 wz=+1.200
-限幅        vx=+5.00 wz=+9.00  ->  限幅为     vx=+1.000 wz=+3.000
-超时零速    停发 cmd_vel 0.5s  ->  自动连续下发 ZERO 帧
-任务回传    模拟器 20 帧        ->  /task_status 收到 20 帧，内容正确
+帧格式逐字节比对        一致
+速度下发               模拟器解析出 vx=+0.500 wz=+1.200
+超速限幅               5.0 -> 1.0，9.0 -> 3.0
+停发 0.5s 后           自动连续下发零速帧（安全停车）
+状态回传               收到 20 帧，字段解析正确
 ```
 
-模拟器自己做的 CRC 与帧尾校验全部通过。
+双向都由对端自己做 CRC 与帧尾校验，不是自证。
 
 ### 带宽上限参考（8N1，每字节 10 bit）
 
