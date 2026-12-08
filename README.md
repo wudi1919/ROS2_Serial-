@@ -71,7 +71,8 @@ crc_type=2  CRC16/MODBUS        C0 50 00 11 22 33 44 66 A9
 crc_type=3  CRC8/Dallas-Maxim   C0 50 00 11 22 33 44 4D
 ```
 
-> 帧里**没有长度字节**，收发双方靠「帧头 → length」的配置映射定帧。改长度必须两端同步改。
+> 帧里**默认不带长度字节**，收发双方靠「帧头 → length」的配置映射定帧；
+> 需要带长度字节时把 `frame.len` 设为 `true`。改长度必须两端同步改。
 
 ## 目录结构
 
@@ -135,7 +136,59 @@ ros2 topic echo /demo_state
 
 ## 配置
 
-### 串口参数（`usart_packets.yaml` 上半部分）
+配置文件只有一个：`config/usart_packets.yaml`（安装后在 `share/ros2_universal_serial/config/`）。
+
+### 完整示例（可直接复制改名用）
+
+```yaml
+/usart_node:
+  ros__parameters:
+    # ---------------- 串口 ----------------
+    port: /dev/ttyUSB0
+    baudrate: 115200
+    parity: none              # none / odd / even
+    stop_bits: 1              # 1 / 15(=1.5) / 2
+    flow_control: none        # none / hardware / software
+    reconnect_interval: 2.0   # 打不开时重试间隔（秒）
+
+    # ---------------- 帧信封 ----------------
+    # 决定帧长什么样：[head1][head2][len?][seq?][payload][crc][end?]
+    frame:
+      seq: true               # 帧里带不带序列号
+      len: false              # 帧里带不带长度字节
+      order: seq_len          # 两者都开时谁在前：seq_len | len_seq
+      tx_end: 0               # 发送帧尾，0=不加；非0=CRC 后追加该字节
+      rx_end: 0               # 接收帧尾，0=不要求；非0=必须以该字节结尾
+
+    # ---------------- 发送队列 ----------------
+    tx_queue_size: 200        # 队列深度
+    tx_qos_depth: 100         # 订阅 QoS 深度
+    drop_policy: drop_oldest  # drop_oldest / block / error
+
+    # ---------------- 包表 ----------------
+    packets:
+      tx:                     # ROS 话题 -> 串口
+        demo_cmd:
+          head1: 171          # 0xAB
+          head2: 186          # 0xBA
+          length: 4           # payload 字节数
+          crc_type: 2         # 0 无 / 1 CRC8-ATM / 2 CRC16-MODBUS / 3 CRC8-Dallas
+          crc_range: all      # all = 整帧 / payload = 只算 payload
+          big_endian: false   # true 时按 field_width 分块翻转
+          topic: /demo_cmd
+
+      rx:                     # 串口 -> ROS 话题
+        demo_state:
+          head1: 192          # 0xC0
+          head2: 208          # 0xD0
+          length: 4
+          crc_type: 2
+          crc_range: all
+          big_endian: false
+          topic: /demo_state
+```
+
+### 参数表
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -146,48 +199,34 @@ ros2 topic echo /demo_state
 | `flow_control` | `none` | `none` / `hardware` / `software` |
 | `reconnect_interval` | `2.0` | 打不开时重试间隔（秒） |
 | `frame.seq` | `true` | 帧里带不带序列号 |
-| `frame.len` | `false` | 帧里带不带长度字节 |
+| `frame.len` | `false` | 帧里带不带长度字节（**不是** payload 长度，payload 长度看包的 `length`） |
 | `frame.order` | `seq_len` | `seq_len` / `len_seq` |
-| `frame.tx_end` | `0` | 发送帧尾字节，`0`=不加 |
-| `frame.rx_end` | `0` | 接收帧尾字节，`0`=不加 |
+| `frame.tx_end` | `0` | 发送帧尾字节，`0` = 不加 |
+| `frame.rx_end` | `0` | 接收帧尾字节，`0` = 不要求 |
 | `tx_queue_size` | `200` | 发送队列深度 |
 | `tx_qos_depth` | `100` | 订阅 QoS 深度 |
 | `drop_policy` | `drop_oldest` | `drop_oldest` / `block` / `error` |
 
 > 数据位固定 **8 位**（`serial_driver` 不支持配置数据位）。
 
-### 包表（`packets` 段）
-
-```yaml
-packets:
-  tx:                      # ROS 话题 -> 串口
-    demo_cmd:
-      head1: 171           # 0xAB
-      head2: 186           # 0xBA
-      length: 4            # payload 字节数
-      crc_type: 2          # 0 无 / 1 CRC8 / 2 CRC16
-      big_endian: false    # false 原样透传
-      topic: /demo_cmd
-
-  rx:                      # 串口 -> ROS 话题
-    demo_state:
-      head1: 192           # 0xC0
-      head2: 208           # 0xD0
-      length: 4
-      crc_type: 2
-      big_endian: false
-      topic: /demo_state
-```
+### 包表字段
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `head1` / `head2` | ✅ | 帧头，**全局唯一**，重复会报错并跳过 |
-| `length` | ✅ | payload 字节数（0~250） |
-| `crc_type` | ✅ | `0` / `1` / `2` / `3` |
-| `crc_range` | ❌ | `all`（默认）/ `payload` |
+| `head1` / `head2` | ✅ | 帧头，**全局唯一**，重复会报错并跳过该包 |
+| `length` | ✅ | payload 字节数（0~250），收发两端必须一致 |
+| `crc_type` | ✅ | `0` 无 / `1` CRC8-ATM / `2` CRC16-MODBUS / `3` CRC8-Dallas |
+| `crc_range` | ❌ | `all`（默认，覆盖 head..payload）/ `payload`（只算 payload） |
 | `topic` | ✅ | 业务话题名 |
-| `big_endian` | ❌ | `true` 时节点自动按 `field_width` 分块翻转 |
-| `field_width` | `big_endian: true` 时必填 | 每个字段的字节数，必须能整除 `length` |
+| `big_endian` | ❌ | `true` 时节点按 `field_width` 分块翻转字节序 |
+| `field_width` | `big_endian: true` 时必填 | 每个字段的字节数，必须整除 `length` |
+
+### 四个易错点
+
+1. **十六进制写十进制**：`head1: 171  # 0xAB`。ROS 2 的 YAML 解析器不保证支持 `0xAB`。
+2. **`length` ≠ `frame.len`**：前者是 payload 有多少字节；后者是"帧里要不要放一个长度字节"。
+3. **帧头全局唯一**：`tx` 和 `rx` 加起来不能重复，否则启动时报错并跳过该包。
+4. **`crc_range` 默认是 `all`**：如果对端只算 payload，必须显式写 `crc_range: payload`，否则 CRC 对不上。
 
 ## 兼容其它协议（示例：408lib/ROS_Bridge）
 
