@@ -24,17 +24,29 @@
 
 ## 帧格式
 
+帧信封可配置（`frame` 段），默认是「2 字节头 + seq + payload + crc」：
+
 ```
-┌───────┬───────┬──────┬───────────────┬───────────────┐
-│ head1 │ head2 │  seq │    payload    │      crc      │
-│  1B   │  1B   │  1B  │   length 字节  │ 0/1/2 字节    │
-└───────┴───────┴──────┴───────────────┴───────────────┘
+┌───────┬───────┬─────────┬───────────────┬──────────┬────────┐
+│ head1 │ head2 │ [len]   │    payload    │   crc    │ [end]  │
+│  1B   │  1B   │ [seq]   │   length 字节  │ 0/1/2 B  │ [1B]   │
+└───────┴───────┴─────────┴───────────────┴──────────┴────────┘
 ```
 
-- `head1 head2`：包类型，每个包唯一
-- `seq`：0~255 循环，接收端据此检测丢包
-- `payload`：数据本体，长度由配置给出，**不占帧字节**
-- `crc`：覆盖 `head1 + head2 + seq + payload`
+| 配置 | 含义 |
+|---|---|
+| `frame.seq` | 帧里是否带序列号（默认 `true`） |
+| `frame.len` | 帧里是否带长度字节（默认 `false`） |
+| `frame.order` | 两者都开时谁在前：`seq_len`（默认）/ `len_seq` |
+| `frame.tx_end` / `frame.rx_end` | 帧尾字节。`0` = 不加；非 `0` = 发送时追加、接收时必须匹配，否则丢帧 |
+
+三种典型信封（实测）：
+
+| 配置 | 帧（payload = `11 22`） |
+|---|---|
+| `seq: true, len: false` | `A0 B0 00 11 22 15` |
+| `seq: true, len: true, order: seq_len` | `A0 B0 00 02 11 22 EB` |
+| `seq: true, len: true, order: len_seq, tx_end: 253` | `FC 41 02 00 11 22 9B FD` |
 
 | crc_type | 算法 | 参数 | CRC 字节数 |
 |---|---|---|---|
@@ -126,6 +138,11 @@ ros2 topic echo /demo_state
 | `stop_bits` | `1` | `1` / `15`(=1.5) / `2` |
 | `flow_control` | `none` | `none` / `hardware` / `software` |
 | `reconnect_interval` | `2.0` | 打不开时重试间隔（秒） |
+| `frame.seq` | `true` | 帧里带不带序列号 |
+| `frame.len` | `false` | 帧里带不带长度字节 |
+| `frame.order` | `seq_len` | `seq_len` / `len_seq` |
+| `frame.tx_end` | `0` | 发送帧尾字节，`0`=不加 |
+| `frame.rx_end` | `0` | 接收帧尾字节，`0`=不加 |
 | `tx_queue_size` | `200` | 发送队列深度 |
 | `tx_qos_depth` | `100` | 订阅 QoS 深度 |
 | `drop_policy` | `drop_oldest` | `drop_oldest` / `block` / `error` |

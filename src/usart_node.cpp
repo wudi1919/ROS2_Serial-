@@ -104,6 +104,17 @@ public:
       static_cast<size_t>(get_parameter_or<int>("tx_qos_depth", 100));
 
     const auto policy = get_parameter_or<std::string>("drop_policy", "drop_oldest");
+    // ---- 帧信封配置 ----
+    tx_env_.has_seq = get_parameter_or<bool>("frame.seq", true);
+    tx_env_.has_len = get_parameter_or<bool>("frame.len", false);
+    const auto order = get_parameter_or<std::string>("frame.order", "seq_len");
+    tx_env_.len_first = (order == "len_seq" || order == "len,seq" || order == "len_seq");
+    const int tx_end = get_parameter_or<int>("frame.tx_end", 0);
+    const int rx_end = get_parameter_or<int>("frame.rx_end", 0);
+    tx_env_.end_byte = static_cast<uint8_t>(tx_end & 0xFF);
+    rx_env_ = tx_env_;
+    rx_env_.end_byte = static_cast<uint8_t>(rx_end & 0xFF);
+
     if (policy == "block") {drop_policy_ = DropPolicy::kBlock;}
     else if (policy == "error") {drop_policy_ = DropPolicy::kError;}
 
@@ -315,10 +326,15 @@ private:
       rx_by_head_[p.head] = &p;
     }
     parser_.set_packets(rx_len);
+    parser_.set_envelope(rx_env_);
 
     RCLCPP_INFO(
-      get_logger(), "usart_node 启动: %zu 个 TX 包, %zu 个 RX 包",
-      tx_packets_.size(), rx_packets_.size());
+      get_logger(), "usart_node 启动: %zu 个 TX 包, %zu 个 RX 包 | 信封: "
+      "seq=%s len=%s order=%s tx_end=0x%02X rx_end=0x%02X",
+      tx_packets_.size(), rx_packets_.size(),
+      tx_env_.has_seq ? "有" : "无", tx_env_.has_len ? "有" : "无",
+      tx_env_.len_first ? "len,seq" : "seq,len",
+      tx_env_.end_byte, rx_env_.end_byte);
     for (const auto & p : tx_packets_) {
       RCLCPP_INFO(
         get_logger(), "  TX %02X %02X len=%-3d crc=%d %s %-10s -> %s",
@@ -409,7 +425,7 @@ private:
   {
     if (!drv_.port()->is_open()) {return;}
     auto bytes = usart::encode_frame(
-      f.head1, f.head2, f.seq, f.payload, f.crc_type);
+      f.head1, f.head2, f.seq, f.payload, f.crc_type, tx_env_);
     size_t off = 0;
     while (off < bytes.size()) {
       if (!running_.load()) {
@@ -579,6 +595,8 @@ private:
   int baud_{115200};
   size_t max_queue_{200};
   DropPolicy drop_policy_{DropPolicy::kDropOldest};
+  usart::Envelope tx_env_{};
+  usart::Envelope rx_env_{};
   double reconnect_interval_{2.0};
 };
 

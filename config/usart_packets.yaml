@@ -30,6 +30,22 @@
     flow_control: none        # none / hardware / software
     reconnect_interval: 2.0   # 打不开设备时每隔几秒重试
 
+    # ---------------- 帧信封 ----------------
+    # 控制帧里放哪些字段、什么顺序、有没有帧尾
+    frame:
+      seq: true               # 帧里带序列号（0~255 循环，用于诊断丢帧）
+      len: false              # 帧里带长度字节（payload 字节数）
+      order: seq_len          # 两者都开时谁在前：seq_len | len_seq
+      tx_end: 0               # 发送帧尾：0=不加；非0=在 CRC 后追加这个字节
+      rx_end: 0               # 接收帧尾：0=不要求；非0=帧必须以这个字节结尾否则丢弃
+                              # 注意：0x00 表示"不加"，所以不能用 0x00 当真实帧尾
+      # 例：某协议要求 FC 41 <len> <seq> <payload> <crc> FD
+      #     seq: true
+      #     len: true
+      #     order: len_seq
+      #     tx_end: 253         # 0xFD
+      #     rx_end: 237         # 0xED
+
     # ---------------- 发送队列 ----------------
     tx_queue_size: 200        # 队列深度
     tx_qos_depth: 100         # 订阅 QoS 深度

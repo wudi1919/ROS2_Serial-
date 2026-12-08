@@ -4,10 +4,15 @@
 // 设计：每个「包」自带一套帧头，帧头即包类型标识；长度不在帧里，
 //       由收发双方按「帧头 -> 长度」映射得知（配置驱动）。
 //
-//   ┌───────┬───────┬──────┬───────────────┬───────────────┐
-//   │ head1 │ head2 │  seq │    payload    │      crc      │
-//   │  1B   │  1B   │  1B  │   length 字节  │ 0/1/2 字节    │
-//   └───────┴───────┴──────┴───────────────┴───────────────┘
+//   帧信封可配置（见 Envelope）：
+//
+//   ┌───────┬───────┬─────────┬───────────────┬──────────┬────────┐
+//   │ head1 │ head2 │ [len]   │    payload    │   crc    │ [end]  │
+//   │  1B   │  1B   │ [seq]   │   length 字节  │ 0/1/2 B  │ [1B]   │
+//   └───────┴───────┴─────────┴───────────────┴──────────┴────────┘
+//
+//   [len] / [seq] 是否出现、谁在前，由 Envelope 决定
+//   [end] 帧尾字节，可选
 //
 //   - head1/head2 : 包类型标识，每个包可以不同（不同设备/不同指令共存）
 //   - seq         : 序列号 0~255 循环，接收端据此检测丢包
@@ -41,6 +46,21 @@ constexpr size_t kCrcLen = 2;
 constexpr size_t kFrameOverhead = kHeaderLen + kCrcLen;
 
 using Header = std::pair<uint8_t, uint8_t>;
+
+// 帧信封：seq / len / 帧尾 是否出现、顺序如何
+struct Envelope
+{
+  bool has_seq{true};      // 帧里带不带序列号
+  bool has_len{false};     // 帧里带不带长度字节
+  bool len_first{false};   // 两者都有时，len 是否排在 seq 前面
+  uint8_t end_byte{0};     // 帧尾字节，0 = 不加
+
+  size_t header_len() const
+  {
+    return 2 + (has_len ? 1 : 0) + (has_seq ? 1 : 0);
+  }
+  size_t tail_len() const {return end_byte ? 1 : 0;}
+};
 
 // 一个包的静态描述：payload 长度 + 校验类型
 struct PacketSpec
@@ -115,13 +135,18 @@ inline Header header_of(const Frame & f) {return {f.head1, f.head2};}
 /// 组帧：head1 head2 seq payload crc16
 inline std::vector<uint8_t> encode_frame(
   uint8_t head1, uint8_t head2, uint8_t seq,
-  const std::vector<uint8_t> & payload, uint8_t crc_type)
+  const std::vector<uint8_t> & payload, uint8_t crc_type,
+  const Envelope & env)
 {
+  const uint8_t len = static_cast<uint8_t>(payload.size());
+
   std::vector<uint8_t> f;
-  f.reserve(payload.size() + kFrameOverhead);
+  f.reserve(payload.size() + env.header_len() + 2 + env.tail_len());
   f.push_back(head1);
   f.push_back(head2);
-  f.push_back(seq);
+  if (env.has_len && env.len_first) {f.push_back(len);}
+  if (env.has_seq) {f.push_back(seq);}
+  if (env.has_len && !env.len_first) {f.push_back(len);}
   f.insert(f.end(), payload.begin(), payload.end());
 
   if (crc_type == 1) {
@@ -133,14 +158,15 @@ inline std::vector<uint8_t> encode_frame(
     f.push_back(static_cast<uint8_t>(c & 0xFF));
     f.push_back(static_cast<uint8_t>((c >> 8) & 0xFF));
   }
+  if (env.end_byte) {f.push_back(env.end_byte);}
   return f;
 }
 
 // ---------------------------------------------------------------------------
 // 拆帧器
 //
-// 必须先 set_packets()，告诉它「哪些帧头、各自 payload 多少字节」，
-// 否则没有长度字节就无法定帧。
+// 必须先 set_packets() 告诉它「哪些帧头、payload 多少字节、什么校验」，
+// 再 set_envelope() 告诉它「帧里有没有 len/seq、谁在前、有没有帧尾」。
 // ---------------------------------------------------------------------------
 class Parser
 {
@@ -149,29 +175,36 @@ public:
   {
     std::vector<Frame> frames;
     size_t crc_errors{0};
-    size_t seq_gaps{0};        // 同一帧头的序列号跳变次数
-    size_t unknown_head{0};    // 未注册帧头导致的滑动字节数
+    size_t seq_gaps{0};
+    size_t unknown_head{0};
+    size_t len_mismatch{0};     // 帧内长度字节与配置不符的次数
+    size_t bad_tail{0};         // 帧尾字节不匹配的次数
   };
 
   void set_packets(const std::map<Header, PacketSpec> & specs)
   {
     specs_ = specs;
-    buf_.clear();
-    last_seq_.clear();
-    has_seq_.clear();
+    reset();
   }
 
+  void set_envelope(const Envelope & env)
+  {
+    env_ = env;
+    reset();
+  }
+
+  const Envelope & envelope() const {return env_;}
   bool empty() const {return specs_.empty();}
 
   Result feed(const uint8_t * data, size_t n)
   {
     Result r;
-    if (specs_.empty()) {return r;}     // 没配置包表，什么也解析不了
+    if (specs_.empty()) {return r;}
 
     buf_.insert(buf_.end(), data, data + n);
     size_t i = 0;
 
-    while (i + kHeaderLen <= buf_.size()) {
+    while (i + 2 <= buf_.size()) {
       Header h{buf_[i], buf_[i + 1]};
       auto it = specs_.find(h);
       if (it == specs_.end()) {
@@ -180,48 +213,81 @@ public:
         continue;
       }
 
-      const size_t plen = it->second.length;
-      const uint8_t ct = it->second.crc_type;
+      const PacketSpec & spec = it->second;
+      const size_t plen = spec.length;
+      const uint8_t ct = spec.crc_type;
       const size_t clen = crc_len_of(ct);
-      const size_t total = kHeaderLen + plen + clen;
-      if (i + total > buf_.size()) {
-        break;                            // 未收全，等下一批
-      }
 
-      bool crc_ok = true;
-      if (ct == 1) {
-        crc_ok = (crc8(&buf_[i], kHeaderLen + plen) == buf_[i + kHeaderLen + plen]);
-      } else if (ct == 3) {
-        crc_ok = (crc8_dallas(&buf_[i], kHeaderLen + plen) ==
-          buf_[i + kHeaderLen + plen]);
-      } else if (ct == 2) {
-        const uint16_t want =
-          static_cast<uint16_t>(buf_[i + kHeaderLen + plen]) |
-          (static_cast<uint16_t>(buf_[i + kHeaderLen + plen + 1]) << 8);
-        crc_ok = (crc16(&buf_[i], kHeaderLen + plen) == want);
-      }
-      if (!crc_ok) {
-        ++r.crc_errors;
-        ++i;                              // 校验失败只滑一字节
+      // 逐字节走到 payload 起点，同时取出 len / seq
+      size_t p = i + 2;
+      uint8_t len_byte = 0;
+      uint8_t seq = 0;
+      bool short_of_header = false;
+
+      auto take = [&](uint8_t & out) -> bool {
+          if (p >= buf_.size()) {short_of_header = true; return false;}
+          out = buf_[p++];
+          return true;
+        };
+
+      if (env_.has_len && env_.len_first) {if (!take(len_byte)) {break;}}
+      if (env_.has_seq) {if (!take(seq)) {break;}}
+      if (env_.has_len && !env_.len_first) {if (!take(len_byte)) {break;}}
+
+      if (env_.has_len && len_byte != plen) {
+        ++r.len_mismatch;
+        ++i;
         continue;
       }
 
-      const uint8_t seq = buf_[i + 2];
-      if (has_seq_[h]) {
-        if (seq != static_cast<uint8_t>(last_seq_[h] + 1)) {
+      const size_t total = (p - i) + plen + clen + env_.tail_len();
+      if (i + total > buf_.size()) {
+        break;                          // 未收全
+      }
+
+      // CRC 覆盖 head..payload（不含 crc、不含帧尾）
+      bool crc_ok = true;
+      const size_t crc_off = p + plen;
+      if (ct == 1) {
+        crc_ok = (crc8(&buf_[i], crc_off - i) == buf_[crc_off]);
+      } else if (ct == 3) {
+        crc_ok = (crc8_dallas(&buf_[i], crc_off - i) == buf_[crc_off]);
+      } else if (ct == 2) {
+        const uint16_t want =
+          static_cast<uint16_t>(buf_[crc_off]) |
+          (static_cast<uint16_t>(buf_[crc_off + 1]) << 8);
+        crc_ok = (crc16(&buf_[i], crc_off - i) == want);
+      }
+      if (!crc_ok) {
+        ++r.crc_errors;
+        ++i;
+        continue;
+      }
+
+      // 帧尾
+      if (env_.end_byte && buf_[i + total - 1] != env_.end_byte) {
+        ++r.bad_tail;
+        ++i;
+        continue;
+      }
+
+      // 序列号连续性
+      if (env_.has_seq) {
+        if (has_seq_[h] && seq != static_cast<uint8_t>(last_seq_[h] + 1)) {
           ++r.seq_gaps;
         }
+        has_seq_[h] = true;
+        last_seq_[h] = seq;
       }
-      has_seq_[h] = true;
-      last_seq_[h] = seq;
 
       Frame f;
       f.head1 = h.first;
       f.head2 = h.second;
       f.seq = seq;
+      f.crc_type = ct;
       f.payload.assign(
-        buf_.begin() + static_cast<long>(i + kHeaderLen),
-        buf_.begin() + static_cast<long>(i + kHeaderLen + plen));
+        buf_.begin() + static_cast<long>(p),
+        buf_.begin() + static_cast<long>(p + plen));
       r.frames.push_back(std::move(f));
 
       i += total;
@@ -240,6 +306,7 @@ public:
 
 private:
   std::map<Header, PacketSpec> specs_;
+  Envelope env_;
   std::vector<uint8_t> buf_;
   std::map<Header, uint8_t> last_seq_;
   std::map<Header, bool> has_seq_;
