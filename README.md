@@ -152,6 +152,7 @@ uart:
     sof: 0xAA
     version: 0x01
     max_payload: 250
+    seq_check: false          # true = 检测收发序列号
     crc:
       type: crc8_atm
       range: all
@@ -162,6 +163,7 @@ uart:
 | `sof` | `0x00 ~ 0xFF` | `0xAA` | **帧起始字节**。组帧时写在第 0 字节；拆帧时靠它滑动匹配同步 |
 | `version` | `0x00 ~ 0xFF` | `0x01` | **协议版本**。组帧写在第 1 字节；拆帧时版本不符直接拒帧并计入 `version_errors` |
 | `max_payload` | `1 ~ 250` | `250` | **payload 上限**（不是某帧的实际长度）。发端超限丢弃；收端 `LEN > max_payload` 判为无效帧继续同步 |
+| `seq_check` | `true` / `false` | `false` | **序列号检测开关**。`true` 时收发两端都按 ID 比对 SEQ，检出丢帧/重复/乱序并计入统计；`false` 时完全不检测、不记账 |
 | `crc.type` | 见下表 | `crc8_atm` | **校验算法** |
 | `crc.range` | `all` / `payload` | `all` | **校验覆盖范围** |
 
@@ -413,6 +415,30 @@ TX 100 帧 (丢 0 替换 12 写错 0 队列 0) | RX 98 帧 (CRC错 0 长度错 0
 | `长度错` | `LEN > max_payload` 次数 | 对端帧格式和本端不一致 |
 | `重同步` | 为找帧头滑过的字节 | 偶发正常；持续增长说明 SOF 配错或波特率不对 |
 | `队列丢` | RX 队列满丢弃数 | 消费太慢，加大 `rx_capacity` |
+
+开启 `seq_check: true` 后，日志会多出一段：
+
+```
+... | SEQ 缺口 1 重复 1 乱序 1 | TX SEQ异常 0
+```
+
+| 字段 | 含义 | 判断 |
+|---|---|---|
+| `SEQ 缺口` | 跳号次数（中间少了帧） | 对端丢帧或串口丢字节 |
+| `SEQ 重复` | 收到重复 SEQ | 对端重发或回环叠加 |
+| `SEQ 乱序` | SEQ 回退 | 对端多线程写同一串口，或帧被拼接错 |
+| `TX SEQ异常` | 本端发出的 SEQ 不连续 | 正常恒为 0；非 0 说明内部有 bug |
+
+> `seq_check: false`（默认）时这段日志不会出现，也没有任何检测开销。
+
+SEQ 判定规则（8 位循环）：
+
+```
+seq == last + 1          正常
+seq == last              重复
+(last+1 .. last+127)     缺口（跳号）
+(last+128 .. last-1)     乱序（回退）
+```
 
 ### 配置错误示例
 

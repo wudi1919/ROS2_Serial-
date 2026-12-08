@@ -16,6 +16,7 @@ uart:
     sof: 0xAA
     version: 0x01
     max_payload: 250
+    seq_check: false          # true = 检测收/发序列号（丢帧/重复/乱序），false = 不检测
     crc:
       type: crc8_atm          # none / crc8_atm / crc16_modbus / crc8_dallas
       range: all              # all = SOF..PAYLOAD / payload = 只算 payload

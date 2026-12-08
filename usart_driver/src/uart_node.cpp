@@ -28,6 +28,7 @@
 #include "usart_interfaces/msg/packet_tx.hpp"
 #include "usart_protocol/frame.hpp"
 #include "usart_protocol/protocol_manager.hpp"
+#include "usart_protocol/seq_tracker.hpp"
 #include "usart_transport/serial_port.hpp"
 
 namespace usart_driver
@@ -291,6 +292,7 @@ private:
         proto_cfg_.version = static_cast<uint8_t>(p["version"].as<int>());
       }
       if (p["max_payload"]) {proto_cfg_.max_payload = p["max_payload"].as<size_t>();}
+      if (p["seq_check"]) {seq_check_ = p["seq_check"].as<bool>();}
       if (auto c = p["crc"]) {
         const std::string t = c["type"] ? c["type"].as<std::string>() : "crc8_atm";
         if (!usart_crc::from_string(t, proto_cfg_.crc_type)) {
@@ -329,6 +331,10 @@ private:
         policies_[r.id] = r.policy;
       }
     }
+
+    // 收发统一：一个开关控制两端
+    tx_seq_.set_enabled(seq_check_);
+    rx_seq_.set_enabled(seq_check_);
 
     return validate(err);
   }
@@ -414,6 +420,9 @@ private:
       if (!tx_buffer_->wait_pop(f, running_)) {break;}
 
       f.seq = seq_[f.id]++;
+      if (tx_seq_.check(f.id, f.seq) != usart_protocol::SeqTracker::Status::kOk) {
+        ++tx_seq_errors_;
+      }
       const auto bytes = protocol_->build(f);
 
       size_t off = 0;
@@ -446,7 +455,12 @@ private:
       crc_errors_ += r.crc_errors;
       len_errors_ += r.len_errors;
       resync_bytes_ += r.resync_bytes;
-      for (const auto & f : r.frames) {rx_buffer_->push(f);}
+      for (const auto & f : r.frames) {
+        if (rx_seq_.check(f.id, f.seq) != usart_protocol::SeqTracker::Status::kOk) {
+          ++rx_seq_errors_;
+        }
+        rx_buffer_->push(f);
+      }
     }
   }
 
@@ -469,7 +483,7 @@ private:
     RCLCPP_INFO(
       get_logger(),
       "TX %lu 帧 (丢 %lu 替换 %lu 写错 %lu 队列 %zu) | "
-      "RX %lu 帧 (CRC错 %lu 长度错 %lu 重同步 %lu 队列丢 %lu)",
+      "RX %lu 帧 (CRC错 %lu 长度错 %lu 重同步 %lu 队列丢 %lu)%s",
       static_cast<unsigned long>(tx_frames_.load()),
       static_cast<unsigned long>(tx_buffer_->dropped()),
       static_cast<unsigned long>(tx_buffer_->replaced()),
@@ -478,7 +492,8 @@ private:
       static_cast<unsigned long>(crc_errors_.load()),
       static_cast<unsigned long>(len_errors_.load()),
       static_cast<unsigned long>(resync_bytes_.load()),
-      static_cast<unsigned long>(rx_buffer_->dropped()));
+      static_cast<unsigned long>(rx_buffer_->dropped()),
+      seq_suffix().c_str());
   }
 
   usart_transport::SerialConfig serial_cfg_;
@@ -487,6 +502,9 @@ private:
   size_t tx_capacity_{200};
   size_t rx_capacity_{200};
   int executor_threads_{3};
+  bool seq_check_{false};
+  usart_protocol::SeqTracker tx_seq_;
+  usart_protocol::SeqTracker rx_seq_;
 
   std::unique_ptr<usart_transport::SerialPort> port_;
   std::unique_ptr<usart_protocol::ProtocolManager> protocol_;
@@ -505,6 +523,22 @@ private:
   std::atomic<uint64_t> rx_frames_{0}, crc_errors_{0};
   std::atomic<uint64_t> len_errors_{0}, resync_bytes_{0};
   std::map<uint8_t, uint8_t> seq_;
+  std::atomic<uint64_t> tx_seq_errors_{0};
+  std::atomic<uint64_t> rx_seq_errors_{0};
+
+  // SEQ 检测关闭时，日志里不出现这一段
+  std::string seq_suffix() const
+  {
+    if (!seq_check_) {return "";}
+    char buf[128];
+    snprintf(
+      buf, sizeof(buf), " | SEQ 缺口 %lu 重复 %lu 乱序 %lu | TX SEQ异常 %lu",
+      static_cast<unsigned long>(rx_seq_.gaps()),
+      static_cast<unsigned long>(rx_seq_.duplicates()),
+      static_cast<unsigned long>(rx_seq_.out_of_order()),
+      static_cast<unsigned long>(tx_seq_errors_.load()));
+    return buf;
+  }
 };
 
 }  // namespace usart_driver

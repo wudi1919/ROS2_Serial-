@@ -7,6 +7,7 @@ uart:
     sof: 0xAA
     version: 0x01
     max_payload: 250
+    seq_check: true           # 回环时打开，验证 SEQ 检测
     crc: {type: crc8_atm, range: all}
   queues: {tx_capacity: 200, rx_capacity: 200}
   threads: {executor: 3}
