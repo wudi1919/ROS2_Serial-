@@ -205,6 +205,7 @@ private:
       groups[p[1]][p[2]] = get_parameter(name);
     }
 
+    bool missing_len = false;
     std::map<usart::Header, usart::PacketSpec> specs;
     for (auto & [name, f] : groups) {
       const std::string who = "rx." + name;
@@ -220,7 +221,9 @@ private:
       }
       if (len == 0 && !env_.has_len) {
         RCLCPP_ERROR(
-          get_logger(), "%s.length=0（变长）要求 frame.len=true，已跳过", who.c_str());
+          get_logger(),
+          "%s 缺少长度信息：frame.len=false 时必须写 length: N，已跳过", who.c_str());
+        missing_len = true;
         continue;
       }
       if (!field_u8(f, "crc_type", ct, who)) {ct = 2;}
@@ -232,6 +235,18 @@ private:
         cr = 1;
       }
       specs[{h1, h2}] = usart::PacketSpec{len, ct, cr};
+    }
+
+    if (missing_len) {
+      RCLCPP_ERROR(
+        get_logger(),
+        "接收方向必须有长度信息：要么 frame.len=true（帧里带长度），"
+        "要么每个帧头写 length: N（定长）");
+    }
+    if (!env_.has_len) {
+      RCLCPP_WARN(
+        get_logger(),
+        "frame.len=false：所有接收帧头都必须写死 length，且不能收变长数据");
     }
 
     parser_.set_packets(specs);

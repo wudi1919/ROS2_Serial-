@@ -55,6 +55,94 @@
 | `seq: true, len: true, order: seq_len` | `A0 B0 00 02 11 22 EB` |
 | `seq: true, len: true, order: len_seq, tx_end: 253` | `FC 41 02 00 11 22 9B FD` |
 
+### 帧示例
+
+以话题 A（`int16 b` + `int16 c`，b=0x1122、c=0x3344）为例，全部为实测抓包。
+
+**① 默认帧：seq + len 都带（变长）**
+
+```
+AA 55 04 00 11 22 33 44 0E
+│  │  │  │  │  │  │  │  └── CRC8/ATM = 0x0E
+│  │  │  │  │  │  └──┴───── c = 0x3344（大端）
+│  │  │  │  └──┴─────────── b = 0x1122（大端）
+│  │  │  └───────────────── seq = 0（每帧自增）
+│  │  └──────────────────── len = 4（自动）
+└──┴─────────────────────── 帧头
+```
+
+**② 换小端打包**
+
+```
+AA 55 04 01 22 11 44 33 28
+```
+
+字段顺序不变（b 在前），只是每个字段内部低字节在前。
+
+**③ 再加一个 `int16 d`，长度自动变**
+
+```
+AA 55 06 02 11 22 33 44 55 66 31
+      ↑           └──┬──┘ └──┬──┘
+     len=6        b, c      d
+```
+
+业务代码和配置都不用改。
+
+**④ 定长模式（`frame.len: false`）**
+
+```
+AA 55 00 11 22 33 44 E4
+      ↑  └──────┬─────┘
+     seq       payload 固定 4 字节
+```
+
+没有长度字节，接收端靠 `rx.<name>.length: 4` 切帧。
+
+**⑤ CRC16/MODBUS**
+
+```
+C0 D0 04 00 11 22 33 44 66 A9
+                        └──┬──┘
+                    CRC16，低字节在前
+```
+
+**⑥ 第三方协议：CRC 只算 payload + 帧尾**
+
+```yaml
+frame:
+  len: true
+  order: len_seq
+  tx_end: 253      # 0xFD
+  rx_end: 237      # 0xED
+```
+```yaml
+      tx:
+        velocity:
+          head1: 252      # 0xFC
+          head2: 65       # 0x41
+          crc_type: 3     # CRC8/Dallas
+          crc_range: payload
+          topic: /cmd_vel_bytes
+```
+
+```
+FC 41 0C 00 00 00 00 3F 00 00 00 00 9A 99 99 3F 0F FD
+│  │  │  │  └──────────────┬──────────────┘  │  └── 帧尾
+│  │  │  │            3 × float32             └── CRC8 只算 payload
+│  │  │  └── seq
+│  │  └───── len = 12
+└──┴──────── 帧头（head2 当 type 用）
+```
+
+> **接收必须有长度信息**：要么 `frame.len: true`（帧里带），要么每个帧头写 `length: N`（定长）。
+> 两者都没有时，节点启动即报错并跳过该帧头：
+>
+> ```
+> [ERROR] rx.demo_state 缺少长度信息：frame.len=false 时必须写 length: N，已跳过
+> [ERROR] 接收方向必须有长度信息：要么 frame.len=true，要么每个帧头写 length: N
+> ```
+
 ### CRC
 
 | crc_type | 算法 | 参数 | 字节数 |
