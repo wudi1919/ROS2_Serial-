@@ -55,6 +55,13 @@
 | 2 | **CRC-16/MODBUS** | 多项式 `0xA001`（反射），初值 `0xFFFF`，低字节在前 | 2 |
 | 3 | **CRC-8/Dallas-Maxim** | 多项式 `0x31`（反射形式 `0x8C`），初值 `0x00` | 1 |
 
+**覆盖范围**由每包的 `crc_range` 决定：
+
+| crc_range | 覆盖 |
+|---|---|
+| `all`（默认） | `head + seq + len + payload` 整帧 |
+| `payload` | 只覆盖 payload |
+
 四种都已实测（同一 payload 的 CRC 字节各不相同）：
 
 ```
@@ -177,9 +184,44 @@ packets:
 | `head1` / `head2` | ✅ | 帧头，**全局唯一**，重复会报错并跳过 |
 | `length` | ✅ | payload 字节数（0~250） |
 | `crc_type` | ✅ | `0` / `1` / `2` / `3` |
+| `crc_range` | ❌ | `all`（默认）/ `payload` |
 | `topic` | ✅ | 业务话题名 |
 | `big_endian` | ❌ | `true` 时节点自动按 `field_width` 分块翻转 |
 | `field_width` | `big_endian: true` 时必填 | 每个字段的字节数，必须能整除 `length` |
+
+## 兼容其它协议（示例：408lib/ROS_Bridge）
+
+调整 `frame` 与包字段，可以逐字节复现别的协议。例如 `FC 41 <len> <seq> <payload> <crc8(payload)> FD`：
+
+```yaml
+/usart_node:
+  ros__parameters:
+    port: /dev/ttyUSB0
+    baudrate: 115200
+    frame:
+      seq: true
+      len: true
+      order: len_seq        # 他们 len 在前
+      tx_end: 253           # 0xFD
+      rx_end: 237           # 0xED
+    packets:
+      tx:
+        velocity:
+          head1: 252        # 0xFC
+          head2: 65         # 0x41
+          length: 12        # 3 × float32
+          crc_type: 3       # Dallas/Maxim
+          crc_range: payload # 只算 payload
+          topic: /cmd_vel_bytes
+```
+
+实测（vx=0.5, vy=0, wz=1.2）：
+
+```
+我们生成: FC 41 0C 00 00 00 00 3F 00 00 00 00 9A 99 99 3F 0F FD
+他们期望: FC 41 0C 00 00 00 00 3F 00 00 00 00 9A 99 99 3F 0F FD
+结果: 完全一致
+```
 
 ## 增删改一个通讯包
 

@@ -66,7 +66,9 @@ struct Envelope
 struct PacketSpec
 {
   uint8_t length{0};
-  uint8_t crc_type{2};      // 0 无 / 1 CRC8 / 2 CRC16
+  uint8_t crc_type{2};      // 0 无 / 1 CRC8/ATM / 2 CRC16/MODBUS / 3 CRC8/Dallas
+  uint8_t crc_range{0};     // 0 = 覆盖 head..payload（整帧）
+                            // 1 = 只覆盖 payload
 };
 
 // ---------------------------------------------------------------------------
@@ -127,6 +129,7 @@ struct Frame
   uint8_t head2{0};
   uint8_t seq{0};
   uint8_t crc_type{2};
+  uint8_t crc_range{0};
   std::vector<uint8_t> payload;
 };
 
@@ -135,7 +138,7 @@ inline Header header_of(const Frame & f) {return {f.head1, f.head2};}
 /// 组帧：head1 head2 seq payload crc16
 inline std::vector<uint8_t> encode_frame(
   uint8_t head1, uint8_t head2, uint8_t seq,
-  const std::vector<uint8_t> & payload, uint8_t crc_type,
+  const std::vector<uint8_t> & payload, uint8_t crc_type, uint8_t crc_range,
   const Envelope & env)
 {
   const uint8_t len = static_cast<uint8_t>(payload.size());
@@ -149,12 +152,15 @@ inline std::vector<uint8_t> encode_frame(
   if (env.has_len && !env.len_first) {f.push_back(len);}
   f.insert(f.end(), payload.begin(), payload.end());
 
+  const uint8_t * crc_data = (crc_range == 1) ? payload.data() : f.data();
+  const size_t crc_n = (crc_range == 1) ? payload.size() : f.size();
+
   if (crc_type == 1) {
-    f.push_back(crc8(f.data(), f.size()));
+    f.push_back(crc8(crc_data, crc_n));
   } else if (crc_type == 3) {
-    f.push_back(crc8_dallas(f.data(), f.size()));
+    f.push_back(crc8_dallas(crc_data, crc_n));
   } else if (crc_type == 2) {
-    const uint16_t c = crc16(f.data(), f.size());
+    const uint16_t c = crc16(crc_data, crc_n);
     f.push_back(static_cast<uint8_t>(c & 0xFF));
     f.push_back(static_cast<uint8_t>((c >> 8) & 0xFF));
   }
@@ -248,15 +254,17 @@ public:
       // CRC 覆盖 head..payload（不含 crc、不含帧尾）
       bool crc_ok = true;
       const size_t crc_off = p + plen;
+      const uint8_t * crc_base = (spec.crc_range == 1) ? &buf_[p] : &buf_[i];
+      const size_t crc_n = (spec.crc_range == 1) ? plen : (crc_off - i);
       if (ct == 1) {
-        crc_ok = (crc8(&buf_[i], crc_off - i) == buf_[crc_off]);
+        crc_ok = (crc8(crc_base, crc_n) == buf_[crc_off]);
       } else if (ct == 3) {
-        crc_ok = (crc8_dallas(&buf_[i], crc_off - i) == buf_[crc_off]);
+        crc_ok = (crc8_dallas(crc_base, crc_n) == buf_[crc_off]);
       } else if (ct == 2) {
         const uint16_t want =
           static_cast<uint16_t>(buf_[crc_off]) |
           (static_cast<uint16_t>(buf_[crc_off + 1]) << 8);
-        crc_ok = (crc16(&buf_[i], crc_off - i) == want);
+        crc_ok = (crc16(crc_base, crc_n) == want);
       }
       if (!crc_ok) {
         ++r.crc_errors;
@@ -285,6 +293,7 @@ public:
       f.head2 = h.second;
       f.seq = seq;
       f.crc_type = ct;
+      f.crc_range = spec.crc_range;
       f.payload.assign(
         buf_.begin() + static_cast<long>(p),
         buf_.begin() + static_cast<long>(p + plen));

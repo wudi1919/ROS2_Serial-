@@ -54,6 +54,7 @@ struct TxPacket
   usart::Header head;
   uint8_t length{0};
   uint8_t crc_type{2};
+  uint8_t crc_range{0};
   bool big_endian{false};
   uint8_t field_width{0};
   std::string topic;
@@ -67,6 +68,7 @@ struct RxPacket
   usart::Header head;
   uint8_t length{0};
   uint8_t crc_type{2};
+  uint8_t crc_range{0};
   bool big_endian{false};
   uint8_t field_width{0};
   std::string topic;
@@ -213,6 +215,19 @@ private:
     return it->second.as_bool();
   }
 
+  static std::string field_str_opt(
+    const std::map<std::string, rclcpp::Parameter> & f,
+    const std::string & key, const std::string & def)
+  {
+    auto it = f.find(key);
+    if (it == f.end() ||
+      it->second.get_type() != rclcpp::ParameterType::PARAMETER_STRING)
+    {
+      return def;
+    }
+    return it->second.as_string();
+  }
+
   bool field_str(const std::map<std::string, rclcpp::Parameter> & f,
     const std::string & key, std::string & out, const std::string & who)
   {
@@ -249,7 +264,7 @@ private:
       auto p = split_dot(full);
       const std::string dir = p[0];
       const std::string who = "packets." + full;
-      uint8_t h1 = 0, h2 = 0, len = 0, crc_type = 2;
+      uint8_t h1 = 0, h2 = 0, len = 0, crc_type = 2, crc_range = 0;
       bool big_endian = false;
       uint8_t field_width = 0;
       std::string topic;
@@ -266,6 +281,15 @@ private:
         RCLCPP_ERROR(
           get_logger(), "%s.crc_type=%u 只支持 0/1/2/3 "
           "(0=无 1=CRC8/ATM 2=CRC16/MODBUS 3=CRC8/Dallas)", who.c_str(), crc_type);
+        continue;
+      }
+      const auto range_str = field_str_opt(fields, "crc_range", "all");
+      if (range_str == "payload") {
+        crc_range = 1;
+      } else if (range_str != "all" && !range_str.empty()) {
+        RCLCPP_ERROR(
+          get_logger(), "%s.crc_range=%s 只支持 all / payload", who.c_str(),
+          range_str.c_str());
         continue;
       }
       big_endian = field_bool(fields, "big_endian", who);
@@ -296,6 +320,7 @@ private:
         pk.head = h;
         pk.length = len;
         pk.crc_type = crc_type;
+        pk.crc_range = crc_range;
         pk.big_endian = big_endian;
         pk.field_width = field_width;
         pk.topic = topic;
@@ -310,12 +335,13 @@ private:
         pk.head = h;
         pk.length = len;
         pk.crc_type = crc_type;
+        pk.crc_range = crc_range;
         pk.big_endian = big_endian;
         pk.field_width = field_width;
         pk.topic = topic;
         pk.pub = create_publisher<Bytes>(topic, 10);
         rx_packets_.push_back(std::move(pk));
-        rx_len[h] = usart::PacketSpec{len, crc_type};
+        rx_len[h] = usart::PacketSpec{len, crc_type, crc_range};
       } else {
         RCLCPP_ERROR(get_logger(), "%s 方向 %s 无效", who.c_str(), dir.c_str());
       }
@@ -378,6 +404,7 @@ private:
     f.head2 = pk.head.second;
     f.seq = pk.seq++;
     f.crc_type = pk.crc_type;
+    f.crc_range = pk.crc_range;
     f.payload = std::move(payload);
     enqueue(std::move(f));
   }
@@ -425,7 +452,7 @@ private:
   {
     if (!drv_.port()->is_open()) {return;}
     auto bytes = usart::encode_frame(
-      f.head1, f.head2, f.seq, f.payload, f.crc_type, tx_env_);
+      f.head1, f.head2, f.seq, f.payload, f.crc_type, f.crc_range, tx_env_);
     size_t off = 0;
     while (off < bytes.size()) {
       if (!running_.load()) {
