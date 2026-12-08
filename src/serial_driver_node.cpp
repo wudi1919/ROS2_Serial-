@@ -59,6 +59,15 @@ public:
       throw std::runtime_error(err);
     }
 
+    // 允许命令行覆盖串口参数（未提供则用 YAML）
+    for (const auto & name : list_parameters({}, 0).names) {
+      if (name == "device") {
+        serial_cfg_.device = get_parameter("device").as_string();
+      } else if (name == "baudrate") {
+        serial_cfg_.baudrate = static_cast<int>(get_parameter("baudrate").as_int());
+      }
+    }
+
     port_ = std::make_unique<SerialPort>(serial_cfg_);
     protocol_ = std::make_unique<ProtocolManager>(protocol_cfg_);
     tx_buffer_ = std::make_unique<TxBuffer>(tx_capacity_, policies_);
