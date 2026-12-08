@@ -84,7 +84,11 @@ public:
         r.pub = codec->advertise(*this, p.topic, p.qos_depth);
         ++n_rx;
       }
-      routes_[p.id] = std::move(r);
+      if (p.direction == Direction::kTx) {
+        tx_routes_[p.id] = std::move(r);
+      } else {
+        rx_routes_[p.id] = std::move(r);
+      }
     }
 
     RCLCPP_INFO(get_logger(), "codec_node 启动: %zu TX 包, %zu RX 包", n_tx, n_rx);
@@ -119,7 +123,8 @@ private:
     auto pk = u["packets"];
     if (!pk || !pk.IsSequence()) {err = "packets 必须是列表"; return false;}
 
-    std::map<int, std::string> ids;
+    std::map<int, std::string> tx_ids;      // TX 方向 ID
+    std::map<int, std::string> rx_ids;      // RX 方向 ID
     for (const auto & item : pk) {
       PacketConfig p;
       if (!item["name"] || !item["id"] || !item["topic"] || !item["codec"]) {
@@ -154,8 +159,9 @@ private:
         return false;
       }
 
+      auto & ids = (p.direction == Direction::kTx) ? tx_ids : rx_ids;
       if (ids.count(p.id)) {
-        err = "packet id " + std::to_string(p.id) + " 重复：" +
+        err = "packet id " + std::to_string(p.id) + " 在同一方向重复：" +
           ids[p.id] + " 与 " + p.name;
         return false;
       }
@@ -176,8 +182,8 @@ private:
 
   void on_rx(const PacketRx & m)
   {
-    auto it = routes_.find(m.id);
-    if (it == routes_.end() || it->second.cfg.direction != Direction::kRx) {
+    auto it = rx_routes_.find(m.id);
+    if (it == rx_routes_.end()) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000, "收到未配置/非接收方向的 ID=0x%02X", m.id);
       return;
@@ -193,7 +199,8 @@ private:
   }
 
   std::vector<PacketConfig> packets_;
-  std::map<uint8_t, Route> routes_;
+  std::map<uint8_t, Route> tx_routes_;      // 发送方向：话题 -> 串口
+  std::map<uint8_t, Route> rx_routes_;      // 接收方向：串口 -> 话题
   rclcpp::Publisher<PacketTx>::SharedPtr tx_pub_;
   rclcpp::Subscription<PacketRx>::SharedPtr rx_sub_;
 };
