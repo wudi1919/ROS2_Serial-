@@ -445,6 +445,58 @@ usart::from_bytes<Cmd, sizeof(int16_t)>(payload, cmd, true);  // 反过来
 TX 100 帧/s (累计 300 丢 0 拒 0 队列 0) | RX 100 帧/s (累计 300 CRC错 0 序号缺口 0 坏帧 0)
 ```
 
+
+## 通用框架节点 `uart_node`
+
+除 `serial_node` + `pack_node` 之外，另有一个**单文件实现**的通用框架节点，
+采用标准信封 `SOF | VERSION | ID | SEQ | LEN | PAYLOAD | CRC`，内置 Codec 注册表。
+
+```bash
+ros2 run ros2_universal_serial uart_node --ros-args \
+  -p config_file:=<包>/share/ros2_universal_serial/config/uart.yaml
+```
+
+### 帧结构
+
+```
+SOF | VERSION | ID | SEQ | LEN | PAYLOAD | CRC
+ 1B     1B      1B    1B    1B    LEN B    0/1/2B
+```
+
+### 配置
+
+```yaml
+uart:
+  serial: {device: /dev/ttyUSB0, baudrate: 115200, parity: none, stop_bits: 1}
+  protocol:
+    sof: 0xAA
+    version: 0x01
+    crc: {type: crc8_atm, range: all}
+  queues: {tx_capacity: 200, rx_capacity: 200}
+  threads: {executor: 3}
+  packets:
+    - {name: cmd_vel,  id: 0x41, direction: tx, topic: /cmd_vel,  codec: TwistCodec, policy: latest}
+    - {name: telemetry, id: 0x42, direction: rx, topic: /telemetry, codec: BytesCodec}
+```
+
+### 内置 Codec
+
+| 名字 | 消息类型 | 布局 |
+|---|---|---|
+| `TwistCodec` | `geometry_msgs/Twist` | 3 × float32 小端（linear.x, linear.y, angular.z） |
+| `BytesCodec` | `std_msgs/UInt8MultiArray` | 字节透传 |
+
+新增数据类型：写一个 `TypedCodec<T>` 子类，实现 `pack` / `unpack`，再用
+`CodecRegistry::instance().add("名字", 工厂)` 注册，即可在 YAML 里引用。
+
+### 实测
+
+```
+TX: Twist(vx=0.5, wz=1.2) -> AA 01 41 00 0C 00 00 00 3F 00 00 00 00 9A 99 99 3F F1
+    SOF     VER ID SEQ LEN  <---- 3 × float32 ---->            CRC
+RX: 帧 ID=0x42 -> /telemetry，坏 CRC 帧被丢弃
+```
+
 ## 测试
 
 ```bash

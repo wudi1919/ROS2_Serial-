@@ -12,6 +12,8 @@ find_package(std_msgs REQUIRED)
 find_package(io_context REQUIRED)
 find_package(serial_driver REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(yaml-cpp REQUIRED)
 
 # ============================================================================
 # 消息
@@ -49,9 +51,19 @@ ament_target_dependencies(pack_node rclcpp std_msgs)
 target_link_libraries(pack_node "${cpp_typesupport_target}")
 
 # ============================================================================
+# 3) 通用框架（单文件）：SOF|VER|ID|SEQ|LEN|PAYLOAD|CRC + Codec 注册表
+# ============================================================================
+add_executable(uart_node src/uart_node.cpp)
+target_include_directories(uart_node PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+ament_target_dependencies(uart_node rclcpp std_msgs geometry_msgs)
+target_link_libraries(uart_node yaml-cpp "${cpp_typesupport_target}")
+
+# ============================================================================
 # 安装
 # ============================================================================
-install(TARGETS serial_node pack_node
+install(TARGETS serial_node pack_node uart_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
