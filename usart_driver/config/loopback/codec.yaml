@@ -1,0 +1,5 @@
+# 回环测试用：同一个 ID 0x41 既发又收，分到两个话题
+uart:
+  packets:
+    - {name: loop_tx, id: 0x41, direction: tx, topic: /loop_tx, codec: BytesCodec}
+    - {name: loop_rx, id: 0x41, direction: rx, topic: /loop_rx, codec: BytesCodec}

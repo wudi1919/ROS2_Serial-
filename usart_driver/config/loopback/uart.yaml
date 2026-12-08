@@ -1,0 +1,12 @@
+# 回环测试用：把 TX 和 RX 短接，发出去的直接收回来
+uart:
+  serial:
+    device: /dev/ttyACM1        # 改成你的回环口
+    baudrate: 115200            # J-Link VCOM 用 115200，不支持 921600
+  protocol:
+    sof: 0xAA
+    version: 0x01
+    max_payload: 250
+    crc: {type: crc8_atm, range: all}
+  queues: {tx_capacity: 200, rx_capacity: 200}
+  threads: {executor: 3}

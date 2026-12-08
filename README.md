@@ -484,13 +484,58 @@ colcon test-result --verbose
 
 测试**不依赖串口和硬件**，用独立实现算 CRC 做交叉验证。
 
-### 端到端测试
+### 端到端测试（虚拟串口）
 
 ```bash
 bash usart_driver/tools/test_uart.sh
 ```
 
 用 socat 造虚拟串口，起两个节点验证：TX 组帧、RX 解包、坏 CRC 丢弃。
+
+### 回环测试（真实硬件）
+
+把串口的 **TX 和 RX 短接**，发出去的数据会原样收回来，用来验证真实链路：
+
+```bash
+bash usart_driver/tools/test_loopback.sh /dev/ttyACM1 115200
+```
+
+用两份回环配置：
+
+```yaml
+# usart_driver/config/loopback/uart.yaml
+serial: {device: /dev/ttyACM1, baudrate: 115200}
+
+# usart_driver/config/loopback/codec.yaml
+packets:
+  - {name: loop_tx, id: 0x41, direction: tx, topic: /loop_tx, codec: BytesCodec}
+  - {name: loop_rx, id: 0x41, direction: rx, topic: /loop_rx, codec: BytesCodec}
+```
+
+> 同一个 ID 可以同时出现在 tx 和 rx 里（路由按方向分开），这是回环测试的前提。
+
+输出：
+
+```
+设备 /dev/ttyACM1 @ 115200: 打开成功
+    长度  结果     耗时
+     0  PASS   49 ms
+     1  PASS   39 ms
+     4  PASS   40 ms
+    12  PASS   39 ms
+    32  PASS   39 ms
+   100  PASS   40 ms
+   250  PASS   40 ms
+
+TX 7 帧 (丢 0 替换 0 写错 0 队列 0) | RX 7 帧 (CRC错 0 长度错 0 重同步 0 队列丢 0)
+RESULT: 全部通过
+```
+
+**排查提示**：
+
+- 帧数翻倍（TX 比发送次数多）→ 有**残留的旧节点进程**在往同一话题发，用 `pgrep -cx codec_node` 检查
+- 打开失败 → 设备被别的程序占用，或设备名变了（`ls /dev/ttyACM*`）
+- J-Link VCOM 用 115200；尝试 921600 会让它重新枚举、端口消失
 
 ---
 
