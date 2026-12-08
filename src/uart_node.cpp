@@ -1,19 +1,13 @@
 // =============================================================================
-// uart_node.cpp —— 通用串口通信框架（单文件实现）
+// uart_node.cpp —— 下游串口节点（单文件）
 //
-// 帧结构:  SOF | VERSION | ID | SEQ | LEN | PAYLOAD | CRC
+// 只做一件事：把"已经打包好的数据"变成帧发出去，把收到的字节拆成帧发出去。
+//   不感知业务话题、不感知消息类型、没有任何 Codec。
 //
-// 文件内分节：
-//   1. 类型定义         Frame / Config / Stats
-//   2. CRC 算法
-//   3. ProtocolManager  组帧 / 拆帧（不感知业务）
-//   4. SerialTransport  串口打开读写关闭（不感知 ROS）
-//   5. Codec            消息 <-> payload（类型擦除 + 注册表）
-//   6. 示例 Codec        TwistCodec / BytesCodec
-//   7. ConfigManager    YAML 解析与校验
-//   8. ThreadManager    TX/RX 线程 + 队列 + 策略
-//   9. RosRouter        Topic / ID / Codec 映射
-//  10. UartNode         组装与统计
+//   /packet_tx (PacketTx: id + payload) ──> 组帧 ──> 串口
+//   /packet_rx (PacketRx: id + seq + payload) <── 拆帧 <── 串口
+//
+// 帧结构: SOF | VERSION | ID | SEQ | LEN | PAYLOAD | CRC
 // =============================================================================
 
 #include <algorithm>
@@ -39,22 +33,22 @@
 #include <unistd.h>
 
 #include <rclcpp/rclcpp.hpp>
-#include <geometry_msgs/msg/twist.hpp>
-#include <std_msgs/msg/u_int8_multi_array.hpp>
 
 #include <yaml-cpp/yaml.h>
+
+#include "ros2_universal_serial/msg/packet_rx.hpp"
+#include "ros2_universal_serial/msg/packet_tx.hpp"
 
 namespace usart
 {
 
 // =============================================================================
-// 1. 类型定义
+// 1. 类型
 // =============================================================================
 
 enum class CrcType : uint8_t {kNone = 0, kCrc8Atm = 1, kCrc16Modbus = 2, kCrc8Dallas = 3};
 enum class CrcRange : uint8_t {kAll = 0, kPayload = 1};
 enum class SendPolicy : uint8_t {kFifo = 0, kLatest = 1};
-enum class Direction : uint8_t {kTx = 0, kRx = 1};
 
 struct Frame
 {
@@ -83,30 +77,25 @@ struct ProtocolConfig
   size_t max_payload{250};
 };
 
-struct PacketConfig
+struct TxRule
 {
-  std::string name;
   uint8_t id{0};
-  Direction direction{Direction::kRx};
-  std::string topic;
-  std::string codec;
   SendPolicy policy{SendPolicy::kFifo};
-  size_t qos_depth{10};
 };
 
 struct Config
 {
   SerialConfig serial;
   ProtocolConfig protocol;
-  std::vector<PacketConfig> packets;
+  std::vector<TxRule> tx_rules;      // 只用来决定每个 ID 的发送策略
   size_t tx_capacity{200};
   size_t rx_capacity{200};
   int executor_threads{3};
 
   SendPolicy policy_of(uint8_t id) const
   {
-    for (const auto & p : packets) {
-      if (p.id == id) {return p.policy;}
+    for (const auto & r : tx_rules) {
+      if (r.id == id) {return r.policy;}
     }
     return SendPolicy::kFifo;
   }
@@ -117,8 +106,7 @@ struct Stats
   std::atomic<uint64_t> tx_frames{0}, tx_dropped{0}, tx_replaced{0}, tx_bytes{0};
   std::atomic<uint64_t> rx_frames{0}, rx_bytes{0};
   std::atomic<uint64_t> rx_crc_errors{0}, rx_len_errors{0}, rx_resync{0};
-  std::atomic<uint64_t> rx_unknown_id{0}, rx_decode_errors{0}, rx_queue_drops{0};
-  std::atomic<uint64_t> tx_write_errors{0}, reopen_count{0};
+  std::atomic<uint64_t> rx_queue_drops{0}, tx_write_errors{0}, reopen_count{0};
 };
 
 // =============================================================================
@@ -404,328 +392,6 @@ private:
 };
 
 // =============================================================================
-// 5. Codec —— 消息 <-> payload（类型擦除）
-// =============================================================================
-
-class Codec
-{
-public:
-  virtual ~Codec() = default;
-  virtual const char * name() const = 0;
-
-  virtual std::vector<uint8_t> encode(const std::shared_ptr<const void> & msg) = 0;
-  virtual std::shared_ptr<void> decode(const std::vector<uint8_t> & payload) = 0;
-
-  virtual rclcpp::SubscriptionBase::SharedPtr subscribe(
-    rclcpp::Node & node, const std::string & topic, size_t qos,
-    std::function<void(const std::shared_ptr<const void> &)> on_msg) = 0;
-
-  virtual rclcpp::PublisherBase::SharedPtr advertise(
-    rclcpp::Node & node, const std::string & topic, size_t qos) = 0;
-
-  virtual void publish(
-    const rclcpp::PublisherBase::SharedPtr & pub,
-    const std::shared_ptr<const void> & msg) = 0;
-};
-
-template<typename MsgT>
-class TypedCodec : public Codec
-{
-public:
-  std::vector<uint8_t> encode(const std::shared_ptr<const void> & m) override
-  {
-    return pack(*std::static_pointer_cast<const MsgT>(m));
-  }
-
-  std::shared_ptr<void> decode(const std::vector<uint8_t> & p) override
-  {
-    auto msg = std::make_shared<MsgT>();
-    if (!unpack(p, *msg)) {return nullptr;}
-    return msg;
-  }
-
-  rclcpp::SubscriptionBase::SharedPtr subscribe(
-    rclcpp::Node & node, const std::string & topic, size_t qos,
-    std::function<void(const std::shared_ptr<const void> &)> cb) override
-  {
-    return node.create_subscription<MsgT>(
-      topic, qos,
-      [cb](typename MsgT::ConstSharedPtr m) {
-        cb(std::static_pointer_cast<const void>(m));
-      });
-  }
-
-  rclcpp::PublisherBase::SharedPtr advertise(
-    rclcpp::Node & node, const std::string & topic, size_t qos) override
-  {
-    return node.create_publisher<MsgT>(topic, qos);
-  }
-
-  void publish(
-    const rclcpp::PublisherBase::SharedPtr & pub,
-    const std::shared_ptr<const void> & msg) override
-  {
-    auto p = std::dynamic_pointer_cast<rclcpp::Publisher<MsgT>>(pub);
-    if (p) {p->publish(*std::static_pointer_cast<const MsgT>(msg));}
-  }
-
-protected:
-  virtual std::vector<uint8_t> pack(const MsgT & m) = 0;
-  virtual bool unpack(const std::vector<uint8_t> & p, MsgT & m) = 0;
-};
-
-class CodecRegistry
-{
-public:
-  using Factory = std::function<std::shared_ptr<Codec>()>;
-
-  static CodecRegistry & instance()
-  {
-    static CodecRegistry inst;
-    return inst;
-  }
-
-  void add(const std::string & name, Factory f)
-  {
-    makers_[name] = std::move(f);
-  }
-
-  std::shared_ptr<Codec> create(const std::string & name) const
-  {
-    auto it = makers_.find(name);
-    return (it == makers_.end()) ? nullptr : it->second();
-  }
-
-  bool has(const std::string & name) const {return makers_.count(name) > 0;}
-
-  std::vector<std::string> names() const
-  {
-    std::vector<std::string> out;
-    for (const auto & kv : makers_) {out.push_back(kv.first);}
-    return out;
-  }
-
-private:
-  std::map<std::string, Factory> makers_;
-};
-
-// 显式逐字段编解码工具（不依赖 struct 布局）
-inline void put_f32_le(std::vector<uint8_t> & out, float v)
-{
-  uint32_t u;
-  std::memcpy(&u, &v, sizeof(u));               // 仅复制标量
-  out.push_back(static_cast<uint8_t>(u & 0xFF));
-  out.push_back(static_cast<uint8_t>((u >> 8) & 0xFF));
-  out.push_back(static_cast<uint8_t>((u >> 16) & 0xFF));
-  out.push_back(static_cast<uint8_t>((u >> 24) & 0xFF));
-}
-
-inline float get_f32_le(const std::vector<uint8_t> & p, size_t off)
-{
-  const uint32_t u = static_cast<uint32_t>(p[off]) |
-    (static_cast<uint32_t>(p[off + 1]) << 8) |
-    (static_cast<uint32_t>(p[off + 2]) << 16) |
-    (static_cast<uint32_t>(p[off + 3]) << 24);
-  float f;
-  std::memcpy(&f, &u, sizeof(f));
-  return f;
-}
-
-// =============================================================================
-// 6. 示例 Codec
-// =============================================================================
-
-class TwistCodec : public TypedCodec<geometry_msgs::msg::Twist>
-{
-public:
-  const char * name() const override {return "TwistCodec";}
-
-protected:
-  std::vector<uint8_t> pack(const geometry_msgs::msg::Twist & m) override
-  {
-    std::vector<uint8_t> out;
-    out.reserve(12);
-    put_f32_le(out, static_cast<float>(m.linear.x));
-    put_f32_le(out, static_cast<float>(m.linear.y));
-    put_f32_le(out, static_cast<float>(m.angular.z));
-    return out;
-  }
-
-  bool unpack(const std::vector<uint8_t> & p, geometry_msgs::msg::Twist & m) override
-  {
-    if (p.size() != 12) {return false;}
-    m.linear.x = get_f32_le(p, 0);
-    m.linear.y = get_f32_le(p, 4);
-    m.angular.z = get_f32_le(p, 8);
-    return true;
-  }
-};
-
-// 透传字节（调试 / 自定义场景）
-class BytesCodec : public TypedCodec<std_msgs::msg::UInt8MultiArray>
-{
-public:
-  const char * name() const override {return "BytesCodec";}
-
-protected:
-  std::vector<uint8_t> pack(const std_msgs::msg::UInt8MultiArray & m) override
-  {
-    return m.data;
-  }
-
-  bool unpack(const std::vector<uint8_t> & p, std_msgs::msg::UInt8MultiArray & m) override
-  {
-    m.data = p;
-    return true;
-  }
-};
-
-[[maybe_unused]] static const bool g_reg_twist =
-  (CodecRegistry::instance().add("TwistCodec", [] {return std::make_shared<TwistCodec>();}),
-  true);
-
-[[maybe_unused]] static const bool g_reg_bytes =
-  (CodecRegistry::instance().add("BytesCodec", [] {return std::make_shared<BytesCodec>();}),
-  true);
-
-// =============================================================================
-// 7. ConfigManager
-// =============================================================================
-
-class ConfigManager
-{
-public:
-  static bool load_file(const std::string & path, Config & cfg, std::string & err)
-  {
-    try {
-      return parse(YAML::LoadFile(path), cfg, err);
-    } catch (const std::exception & e) {
-      err = std::string("读取 YAML 失败: ") + e.what();
-      return false;
-    }
-  }
-
-  static bool parse(const YAML::Node & root, Config & cfg, std::string & err)
-  {
-    const YAML::Node u = root["uart"] ? root["uart"] : root;
-    if (!u) {
-      err = "缺少顶层 uart 节点";
-      return false;
-    }
-
-    if (auto s = u["serial"]) {
-      if (s["device"]) {cfg.serial.device = s["device"].as<std::string>();}
-      if (s["baudrate"]) {cfg.serial.baudrate = s["baudrate"].as<int>();}
-      if (s["parity"]) {cfg.serial.parity = s["parity"].as<std::string>();}
-      if (s["stop_bits"]) {cfg.serial.stop_bits = s["stop_bits"].as<int>();}
-      if (s["flow_control"]) {cfg.serial.flow_control = s["flow_control"].as<std::string>();}
-      if (s["reconnect_interval"]) {
-        cfg.serial.reconnect_interval = s["reconnect_interval"].as<double>();
-      }
-    }
-
-    if (auto p = u["protocol"]) {
-      if (p["sof"]) {cfg.protocol.sof = static_cast<uint8_t>(p["sof"].as<int>());}
-      if (p["version"]) {cfg.protocol.version = static_cast<uint8_t>(p["version"].as<int>());}
-      if (p["max_payload"]) {cfg.protocol.max_payload = p["max_payload"].as<size_t>();}
-      if (auto c = p["crc"]) {
-        const std::string t = c["type"] ? c["type"].as<std::string>() : "crc8_atm";
-        if (t == "none") {cfg.protocol.crc_type = CrcType::kNone;}
-        else if (t == "crc8_atm") {cfg.protocol.crc_type = CrcType::kCrc8Atm;}
-        else if (t == "crc16_modbus") {cfg.protocol.crc_type = CrcType::kCrc16Modbus;}
-        else if (t == "crc8_dallas") {cfg.protocol.crc_type = CrcType::kCrc8Dallas;}
-        else {
-          err = "crc.type=" + t + " 只支持 none/crc8_atm/crc16_modbus/crc8_dallas";
-          return false;
-        }
-        const std::string rg = c["range"] ? c["range"].as<std::string>() : "all";
-        if (rg == "payload") {cfg.protocol.crc_range = CrcRange::kPayload;}
-        else if (rg != "all") {
-          err = "crc.range=" + rg + " 只支持 all/payload";
-          return false;
-        }
-      }
-    }
-
-    if (auto q = u["queues"]) {
-      if (q["tx_capacity"]) {cfg.tx_capacity = q["tx_capacity"].as<size_t>();}
-      if (q["rx_capacity"]) {cfg.rx_capacity = q["rx_capacity"].as<size_t>();}
-    }
-
-    if (auto t = u["threads"]) {
-      if (t["executor"]) {cfg.executor_threads = t["executor"].as<int>();}
-    }
-
-    auto pk = u["packets"];
-    if (!pk || !pk.IsSequence()) {
-      err = "packets 必须是列表";
-      return false;
-    }
-
-    std::map<int, std::string> ids;
-    for (const auto & item : pk) {
-      PacketConfig p;
-      if (!item["name"] || !item["id"] || !item["topic"] || !item["codec"]) {
-        err = "每个 packet 必须包含 name/id/topic/codec";
-        return false;
-      }
-      p.name = item["name"].as<std::string>();
-      p.id = static_cast<uint8_t>(item["id"].as<int>());
-      p.topic = item["topic"].as<std::string>();
-      p.codec = item["codec"].as<std::string>();
-
-      const std::string dir = item["direction"] ? item["direction"].as<std::string>() : "rx";
-      if (dir == "tx") {p.direction = Direction::kTx;}
-      else if (dir == "rx") {p.direction = Direction::kRx;}
-      else {
-        err = "packet " + p.name + ".direction=" + dir + " 只支持 tx/rx";
-        return false;
-      }
-
-      if (item["policy"]) {
-        const std::string pol = item["policy"].as<std::string>();
-        if (pol == "latest") {p.policy = SendPolicy::kLatest;}
-        else if (pol != "fifo") {
-          err = "packet " + p.name + ".policy=" + pol + " 只支持 fifo/latest";
-          return false;
-        }
-      }
-      if (item["qos_depth"]) {p.qos_depth = item["qos_depth"].as<size_t>();}
-
-      if (ids.count(p.id)) {
-        err = "packet id " + std::to_string(p.id) + " 重复：" + ids[p.id] + " 与 " + p.name;
-        return false;
-      }
-      ids[p.id] = p.name;
-      cfg.packets.push_back(std::move(p));
-    }
-
-    return validate(cfg, err);
-  }
-
-  static bool validate(const Config & cfg, std::string & err)
-  {
-    if (cfg.tx_capacity == 0) {err = "queues.tx_capacity 必须 > 0"; return false;}
-    if (cfg.rx_capacity == 0) {err = "queues.rx_capacity 必须 > 0"; return false;}
-    if (cfg.executor_threads < 1) {err = "threads.executor 必须 >= 1"; return false;}
-    if (cfg.protocol.max_payload == 0 || cfg.protocol.max_payload > 255) {
-      err = "protocol.max_payload 必须在 1~255";
-      return false;
-    }
-    for (const auto & p : cfg.packets) {
-      if (!CodecRegistry::instance().has(p.codec)) {
-        std::string avail;
-        for (const auto & n : CodecRegistry::instance().names()) {avail += n + " ";}
-        err = "codec \"" + p.codec + "\" 未注册，已注册：" + avail;
-        return false;
-      }
-      if (p.topic.empty()) {err = "packet " + p.name + " topic 为空"; return false;}
-    }
-    return true;
-  }
-};
-
-// =============================================================================
 // 8. ThreadManager —— TX/RX 线程 + 队列
 // =============================================================================
 
@@ -897,97 +563,102 @@ private:
   std::thread tx_thread_, rx_thread_;
 };
 
+
 // =============================================================================
-// 9. RosRouter —— Topic / ID / Codec 映射
+// 9. ConfigManager（只解析串口 / 协议 / 队列 / 发送策略）
 // =============================================================================
 
-class RosRouter
+class ConfigManager
 {
 public:
-  using TxSink = std::function<void(const Frame &)>;
-
-  RosRouter(rclcpp::Node & node, const Config & cfg, Stats & stats, TxSink sink)
-  : node_(node), cfg_(cfg), stats_(stats), sink_(std::move(sink)) {}
-
-  bool start(std::string & err)
+  static bool load_file(const std::string & path, Config & cfg, std::string & err)
   {
-    for (const auto & p : cfg_.packets) {
-      auto codec = CodecRegistry::instance().create(p.codec);
-      if (!codec) {
-        err = "创建 codec 失败: " + p.codec;
-        return false;
-      }
+    try {
+      return parse(YAML::LoadFile(path), cfg, err);
+    } catch (const std::exception & e) {
+      err = std::string("读取 YAML 失败: ") + e.what();
+      return false;
+    }
+  }
 
-      Route route;
-      route.cfg = p;
-      route.codec = codec;
+  static bool parse(const YAML::Node & root, Config & cfg, std::string & err)
+  {
+    const YAML::Node u = root["uart"] ? root["uart"] : root;
+    if (!u) {err = "缺少顶层 uart 节点"; return false;}
 
-      if (p.direction == Direction::kTx) {
-        route.sub = codec->subscribe(
-          node_, p.topic, p.qos_depth,
-          [this, id = p.id, codec](const std::shared_ptr<const void> & msg) {
-            Frame f;
-            f.id = id;
-            f.payload = codec->encode(msg);
-            sink_(f);
-          });
-      } else {
-        route.pub = codec->advertise(node_, p.topic, p.qos_depth);
+    if (auto s = u["serial"]) {
+      if (s["device"]) {cfg.serial.device = s["device"].as<std::string>();}
+      if (s["baudrate"]) {cfg.serial.baudrate = s["baudrate"].as<int>();}
+      if (s["parity"]) {cfg.serial.parity = s["parity"].as<std::string>();}
+      if (s["stop_bits"]) {cfg.serial.stop_bits = s["stop_bits"].as<int>();}
+      if (s["flow_control"]) {cfg.serial.flow_control = s["flow_control"].as<std::string>();}
+      if (s["reconnect_interval"]) {
+        cfg.serial.reconnect_interval = s["reconnect_interval"].as<double>();
       }
-      routes_[p.id] = std::move(route);
+    }
+
+    if (auto p = u["protocol"]) {
+      if (p["sof"]) {cfg.protocol.sof = static_cast<uint8_t>(p["sof"].as<int>());}
+      if (p["version"]) {cfg.protocol.version = static_cast<uint8_t>(p["version"].as<int>());}
+      if (p["max_payload"]) {cfg.protocol.max_payload = p["max_payload"].as<size_t>();}
+      if (auto c = p["crc"]) {
+        const std::string t = c["type"] ? c["type"].as<std::string>() : "crc8_atm";
+        if (t == "none") {cfg.protocol.crc_type = CrcType::kNone;}
+        else if (t == "crc8_atm") {cfg.protocol.crc_type = CrcType::kCrc8Atm;}
+        else if (t == "crc16_modbus") {cfg.protocol.crc_type = CrcType::kCrc16Modbus;}
+        else if (t == "crc8_dallas") {cfg.protocol.crc_type = CrcType::kCrc8Dallas;}
+        else {err = "crc.type=" + t + " 只支持 none/crc8_atm/crc16_modbus/crc8_dallas"; return false;}
+        const std::string rg = c["range"] ? c["range"].as<std::string>() : "all";
+        if (rg == "payload") {cfg.protocol.crc_range = CrcRange::kPayload;}
+        else if (rg != "all") {err = "crc.range=" + rg + " 只支持 all/payload"; return false;}
+      }
+    }
+
+    if (auto q = u["queues"]) {
+      if (q["tx_capacity"]) {cfg.tx_capacity = q["tx_capacity"].as<size_t>();}
+      if (q["rx_capacity"]) {cfg.rx_capacity = q["rx_capacity"].as<size_t>();}
+    }
+    if (auto t = u["threads"]) {
+      if (t["executor"]) {cfg.executor_threads = t["executor"].as<int>();}
+    }
+
+    // tx_policies: 每个 ID 的发送策略（可选）
+    if (auto tp = u["tx_policies"]) {
+      for (const auto & item : tp) {
+        TxRule r;
+        r.id = static_cast<uint8_t>(item["id"].as<int>());
+        const std::string pol = item["policy"] ? item["policy"].as<std::string>() : "fifo";
+        if (pol == "latest") {r.policy = SendPolicy::kLatest;}
+        else if (pol != "fifo") {
+          err = "tx_policies policy=" + pol + " 只支持 fifo/latest";
+          return false;
+        }
+        cfg.tx_rules.push_back(r);
+      }
+    }
+
+    return validate(cfg, err);
+  }
+
+  static bool validate(const Config & cfg, std::string & err)
+  {
+    if (cfg.tx_capacity == 0) {err = "queues.tx_capacity 必须 > 0"; return false;}
+    if (cfg.rx_capacity == 0) {err = "queues.rx_capacity 必须 > 0"; return false;}
+    if (cfg.executor_threads < 1) {err = "threads.executor 必须 >= 1"; return false;}
+    if (cfg.protocol.max_payload == 0 || cfg.protocol.max_payload > 255) {
+      err = "protocol.max_payload 必须在 1~255";
+      return false;
     }
     return true;
   }
-
-  void stop()
-  {
-    routes_.clear();
-  }
-
-  void dispatch(const Frame & f)
-  {
-    auto it = routes_.find(f.id);
-    if (it == routes_.end()) {
-      ++stats_.rx_unknown_id;
-      return;
-    }
-    if (it->second.cfg.direction != Direction::kRx) {
-      return;                              // 发送方向的 ID 收到不处理
-    }
-    auto msg = it->second.codec->decode(f.payload);
-    if (!msg) {
-      ++stats_.rx_decode_errors;
-      return;
-    }
-    it->second.codec->publish(it->second.pub, msg);
-    ++stats_.rx_frames;
-  }
-
-  bool has_id(uint8_t id) const {return routes_.count(id) > 0;}
-
-private:
-  struct Route
-  {
-    PacketConfig cfg;
-    std::shared_ptr<Codec> codec;
-    rclcpp::PublisherBase::SharedPtr pub;
-    rclcpp::SubscriptionBase::SharedPtr sub;
-  };
-
-  rclcpp::Node & node_;
-  const Config & cfg_;
-  Stats & stats_;
-  TxSink sink_;
-  std::unordered_map<uint8_t, Route> routes_;
 };
 
-}  // namespace usart
+// =============================================================================
+// 10. UartNode
+// =============================================================================
 
-// =============================================================================
-// 10. UartNode —— 组装
-// =============================================================================
-namespace usart
-{
+using PacketTx = ros2_universal_serial::msg::PacketTx;
+using PacketRx = ros2_universal_serial::msg::PacketRx;
 
 class UartNode : public rclcpp::Node
 {
@@ -996,16 +667,9 @@ public:
   : rclcpp::Node("uart_node", options)
   {
     const std::string cfg_file = get_parameter_or<std::string>("config_file", "");
-    bool ok = true;
     std::string err;
-
-    if (cfg_file.empty()) {
-      err = "必须通过参数 config_file 指定 YAML";
-      ok = false;
-    } else {
-      ok = ConfigManager::load_file(cfg_file, cfg_, err);
-    }
-    if (!ok) {
+    if (cfg_file.empty() || !ConfigManager::load_file(cfg_file, cfg_, err)) {
+      if (cfg_file.empty()) {err = "必须通过参数 config_file 指定 YAML";}
       RCLCPP_FATAL(get_logger(), "配置加载失败: %s", err.c_str());
       throw std::runtime_error(err);
     }
@@ -1013,38 +677,23 @@ public:
     transport_ = std::make_unique<SerialTransport>(cfg_.serial);
     protocol_ = std::make_unique<ProtocolManager>(cfg_.protocol);
     threads_ = std::make_unique<ThreadManager>(*transport_, *protocol_, cfg_, stats_);
-    router_ = std::make_unique<RosRouter>(
-      *this, cfg_, stats_,
-      [this](const Frame & f) {threads_->push(f);});
 
-    if (!router_->start(err)) {
-      RCLCPP_FATAL(get_logger(), "路由创建失败: %s", err.c_str());
-      throw std::runtime_error(err);
-    }
+    rx_pub_ = create_publisher<PacketRx>("packet_rx", 100);
+    tx_sub_ = create_subscription<PacketTx>(
+      "packet_tx", 100, [this](PacketTx::SharedPtr m) {on_tx(*m);});
 
     RCLCPP_INFO(
-      get_logger(), "uart_node 启动: %zu 个包 | SOF=0x%02X VER=0x%02X CRC=%d range=%s",
-      cfg_.packets.size(), cfg_.protocol.sof, cfg_.protocol.version,
+      get_logger(), "uart_node 启动（只做串口）| SOF=0x%02X VER=0x%02X CRC=%d range=%s",
+      cfg_.protocol.sof, cfg_.protocol.version,
       static_cast<int>(cfg_.protocol.crc_type),
       cfg_.protocol.crc_range == CrcRange::kPayload ? "payload" : "all");
-    for (const auto & p : cfg_.packets) {
-      RCLCPP_INFO(
-        get_logger(), "  %s ID=0x%02X %-10s %s -> %s",
-        p.direction == Direction::kTx ? "TX" : "RX", p.id,
-        p.name.c_str(), p.codec.c_str(), p.topic.c_str());
-    }
 
-    // 打开串口（失败则定时重试）
     last_open_try_ = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     try_open();
     open_timer_ = create_wall_timer(
       std::chrono::milliseconds(500), [this]() {try_open();});
-
-    // 排空 RX 队列（RX 线程只入队，不在里面发消息）
     rx_timer_ = create_wall_timer(
       std::chrono::milliseconds(1), [this]() {drain_rx();});
-
-    // 统计
     stat_timer_ = create_wall_timer(
       std::chrono::seconds(1), [this]() {report();});
 
@@ -1054,12 +703,26 @@ public:
   ~UartNode() override
   {
     if (threads_) {threads_->stop();}
-    if (router_) {router_->stop();}
   }
 
   const Config & config() const {return cfg_;}
 
 private:
+  void on_tx(const PacketTx & m)
+  {
+    if (m.payload.size() > cfg_.protocol.max_payload) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 2000, "ID=0x%02X payload %zu 超过上限 %zu",
+        m.id, m.payload.size(), cfg_.protocol.max_payload);
+      return;
+    }
+    Frame f;
+    f.version = cfg_.protocol.version;
+    f.id = m.id;
+    f.payload = m.payload;                 // 已经是打包好的字节，原样上帧
+    threads_->push(f);
+  }
+
   void try_open()
   {
     if (transport_->is_open()) {return;}
@@ -1087,7 +750,12 @@ private:
     Frame f;
     int budget = 200;
     while (budget-- > 0 && threads_->pop_rx(f)) {
-      router_->dispatch(f);
+      PacketRx out;
+      out.id = f.id;
+      out.seq = f.seq;
+      out.payload = f.payload;
+      rx_pub_->publish(out);
+      ++stats_.rx_frames;
     }
   }
 
@@ -1096,7 +764,7 @@ private:
     RCLCPP_INFO(
       get_logger(),
       "TX %lu 帧 (丢 %lu 替换 %lu 写错 %lu 队列 %zu) | "
-      "RX %lu 帧 (CRC错 %lu 长度错 %lu 重同步 %lu 未知ID %lu 解码错 %lu 队列丢 %lu)",
+      "RX %lu 帧 (CRC错 %lu 长度错 %lu 重同步 %lu 队列丢 %lu)",
       static_cast<unsigned long>(stats_.tx_frames.load()),
       static_cast<unsigned long>(stats_.tx_dropped.load()),
       static_cast<unsigned long>(stats_.tx_replaced.load()),
@@ -1106,8 +774,6 @@ private:
       static_cast<unsigned long>(stats_.rx_crc_errors.load()),
       static_cast<unsigned long>(stats_.rx_len_errors.load()),
       static_cast<unsigned long>(stats_.rx_resync.load()),
-      static_cast<unsigned long>(stats_.rx_unknown_id.load()),
-      static_cast<unsigned long>(stats_.rx_decode_errors.load()),
       static_cast<unsigned long>(stats_.rx_queue_drops.load()));
   }
 
@@ -1116,7 +782,8 @@ private:
   std::unique_ptr<SerialTransport> transport_;
   std::unique_ptr<ProtocolManager> protocol_;
   std::unique_ptr<ThreadManager> threads_;
-  std::unique_ptr<RosRouter> router_;
+  rclcpp::Publisher<PacketRx>::SharedPtr rx_pub_;
+  rclcpp::Subscription<PacketTx>::SharedPtr tx_sub_;
   std::chrono::steady_clock::time_point last_open_try_{};
   rclcpp::TimerBase::SharedPtr open_timer_, rx_timer_, stat_timer_;
 };

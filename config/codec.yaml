@@ -1,0 +1,18 @@
+# =============================================================================
+# 上游业务节点配置：只管话题 + Codec，不管串口
+# =============================================================================
+
+uart:
+  packets:
+    - name: cmd_vel
+      id: 0x41
+      direction: tx
+      topic: /cmd_vel
+      codec: TwistCodec         # 3 × float32 小端
+
+    - name: telemetry
+      id: 0x42
+      direction: rx
+      topic: /telemetry
+      codec: BytesCodec         # 字节透传
+      qos_depth: 50

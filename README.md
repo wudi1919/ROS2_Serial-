@@ -446,15 +446,19 @@ TX 100 帧/s (累计 300 丢 0 拒 0 队列 0) | RX 100 帧/s (累计 300 CRC错
 ```
 
 
-## 通用框架节点 `uart_node`
+## 通用框架节点（`uart_node` + `codec_node`）
 
-除 `serial_node` + `pack_node` 之外，另有一个**单文件实现**的通用框架节点，
-采用标准信封 `SOF | VERSION | ID | SEQ | LEN | PAYLOAD | CRC`，内置 Codec 注册表。
+除了 `serial_node` + `pack_node`，还有一套按标准信封实现的通用框架：
 
-```bash
-ros2 run ros2_universal_serial uart_node --ros-args \
-  -p config_file:=<包>/share/ros2_universal_serial/config/uart.yaml
 ```
+业务话题 ──[codec_node]──> /packet_tx ──[uart_node]──> 串口
+业务话题 <─[codec_node]── /packet_rx <─[uart_node]──< 串口
+```
+
+- **`uart_node`（下游串口节点）**：只做「已经打包好的 id+payload ↔ 帧 ↔ 串口」。
+  不感知业务话题、不感知消息类型、**没有任何 Codec**。
+- **`codec_node`（上游业务节点）**：只做「业务话题 ↔ payload 字节」。
+  不碰串口、不碰帧头、不碰 CRC。
 
 ### 帧结构
 
@@ -463,7 +467,19 @@ SOF | VERSION | ID | SEQ | LEN | PAYLOAD | CRC
  1B     1B      1B    1B    1B    LEN B    0/1/2B
 ```
 
+### 运行
+
+```bash
+ros2 run ros2_universal_serial uart_node --ros-args \
+  -p config_file:=<包>/share/ros2_universal_serial/config/uart.yaml
+
+ros2 run ros2_universal_serial codec_node --ros-args \
+  -p config_file:=<包>/share/ros2_universal_serial/config/codec.yaml
+```
+
 ### 配置
+
+**`config/uart.yaml`（串口节点）**——串口、协议、队列、发送策略：
 
 ```yaml
 uart:
@@ -474,8 +490,16 @@ uart:
     crc: {type: crc8_atm, range: all}
   queues: {tx_capacity: 200, rx_capacity: 200}
   threads: {executor: 3}
+  tx_policies:
+    - {id: 0x41, policy: latest}    # 速度类只留最新
+```
+
+**`config/codec.yaml`（业务节点）**——话题、ID、Codec：
+
+```yaml
+uart:
   packets:
-    - {name: cmd_vel,  id: 0x41, direction: tx, topic: /cmd_vel,  codec: TwistCodec, policy: latest}
+    - {name: cmd_vel,   id: 0x41, direction: tx, topic: /cmd_vel,   codec: TwistCodec}
     - {name: telemetry, id: 0x42, direction: rx, topic: /telemetry, codec: BytesCodec}
 ```
 
@@ -486,15 +510,18 @@ uart:
 | `TwistCodec` | `geometry_msgs/Twist` | 3 × float32 小端（linear.x, linear.y, angular.z） |
 | `BytesCodec` | `std_msgs/UInt8MultiArray` | 字节透传 |
 
-新增数据类型：写一个 `TypedCodec<T>` 子类，实现 `pack` / `unpack`，再用
+新增数据类型：继承 `TypedCodec<T>`，实现 `pack` / `unpack`，再用
 `CodecRegistry::instance().add("名字", 工厂)` 注册，即可在 YAML 里引用。
 
 ### 实测
 
 ```
-TX: Twist(vx=0.5, wz=1.2) -> AA 01 41 00 0C 00 00 00 3F 00 00 00 00 9A 99 99 3F F1
-    SOF     VER ID SEQ LEN  <---- 3 × float32 ---->            CRC
-RX: 帧 ID=0x42 -> /telemetry，坏 CRC 帧被丢弃
+/cmd_vel: Twist(vx=0.5, wz=1.2)
+  -> 帧: AA 01 41 00 0C 00 00 00 3F 00 00 00 00 9A 99 99 3F F1
+         SOF VER ID SEQ LEN <---- 3 × float32 ---->        CRC
+
+串口帧 ID=0x42 -> /telemetry 收到对应字节
+坏 CRC 帧 -> 丢弃
 ```
 
 ## 测试

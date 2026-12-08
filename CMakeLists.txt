@@ -21,6 +21,8 @@ find_package(yaml-cpp REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MessageTx.msg"
   "msg/MessageRx.msg"
+  "msg/PacketTx.msg"
+  "msg/PacketRx.msg"
   "msg/SerialStatus.msg"
 )
 
@@ -61,9 +63,16 @@ ament_target_dependencies(uart_node rclcpp std_msgs geometry_msgs)
 target_link_libraries(uart_node yaml-cpp "${cpp_typesupport_target}")
 
 # ============================================================================
+# 4) 业务层（单文件）：话题 <-> payload，Codec 注册表
+# ============================================================================
+add_executable(codec_node src/codec_node.cpp)
+ament_target_dependencies(codec_node rclcpp std_msgs geometry_msgs)
+target_link_libraries(codec_node yaml-cpp "${cpp_typesupport_target}")
+
+# ============================================================================
 # 安装
 # ============================================================================
-install(TARGETS serial_node pack_node uart_node
+install(TARGETS serial_node pack_node uart_node codec_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
