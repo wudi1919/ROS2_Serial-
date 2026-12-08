@@ -674,15 +674,6 @@ public:
       throw std::runtime_error(err);
     }
 
-    // 允许命令行覆盖串口参数（未给则用 YAML）
-    for (const auto & name : list_parameters({}, 0).names) {
-      if (name == "device") {
-        cfg_.serial.device = get_parameter("device").as_string();
-      } else if (name == "baudrate") {
-        cfg_.serial.baudrate = static_cast<int>(get_parameter("baudrate").as_int());
-      }
-    }
-
     transport_ = std::make_unique<SerialTransport>(cfg_.serial);
     protocol_ = std::make_unique<ProtocolManager>(cfg_.protocol);
     threads_ = std::make_unique<ThreadManager>(*transport_, *protocol_, cfg_, stats_);
