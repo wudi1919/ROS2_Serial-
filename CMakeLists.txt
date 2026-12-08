@@ -14,32 +14,44 @@ find_package(serial_driver REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 
 # ============================================================================
-# 消息：运行状态
+# 消息
 # ============================================================================
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/MessageTx.msg"
+  "msg/MessageRx.msg"
   "msg/SerialStatus.msg"
 )
 
+rosidl_get_typesupport_target(cpp_typesupport_target
+  ${PROJECT_NAME} "rosidl_typesupport_cpp")
+
 # ============================================================================
-# 串口通讯节点
+# 1) 串口层：帧 <-> 字节，只管串口
 # ============================================================================
-add_executable(usart_node src/usart_node.cpp)
-target_include_directories(usart_node PRIVATE
+add_executable(serial_node src/serial_node.cpp)
+target_include_directories(serial_node PRIVATE
   ${serial_driver_INCLUDE_DIRS}
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_directories(usart_node PRIVATE ${serial_driver_LIBRARY_DIRS})
-target_link_libraries(usart_node ${serial_driver_LIBRARIES})
-ament_target_dependencies(usart_node rclcpp std_msgs io_context)
+target_link_directories(serial_node PRIVATE ${serial_driver_LIBRARY_DIRS})
+target_link_libraries(serial_node ${serial_driver_LIBRARIES})
+ament_target_dependencies(serial_node rclcpp std_msgs io_context)
+target_link_libraries(serial_node "${cpp_typesupport_target}")
 
-rosidl_get_typesupport_target(cpp_typesupport_target
-  ${PROJECT_NAME} "rosidl_typesupport_cpp")
-target_link_libraries(usart_node "${cpp_typesupport_target}")
+# ============================================================================
+# 2) 业务层：话题 <-> payload，只管话题
+# ============================================================================
+add_executable(pack_node src/pack_node.cpp)
+target_include_directories(pack_node PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+ament_target_dependencies(pack_node rclcpp std_msgs)
+target_link_libraries(pack_node "${cpp_typesupport_target}")
 
 # ============================================================================
 # 安装
 # ============================================================================
-install(TARGETS usart_node
+install(TARGETS serial_node pack_node
   DESTINATION lib/${PROJECT_NAME}
 )
 

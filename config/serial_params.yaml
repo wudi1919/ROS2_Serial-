@@ -1,0 +1,47 @@
+# =============================================================================
+# serial_node 配置：串口 + 帧信封 + 接收帧头表
+#
+# 只负责"帧 <-> 字节"，不知道任何业务话题。业务映射在 pack_topics.yaml。
+# =============================================================================
+
+/serial_node:
+  ros__parameters:
+    # ---------------- 串口 ----------------
+    port: /dev/ttyUSB0
+    baudrate: 115200
+    parity: none              # none / odd / even
+    stop_bits: 1              # 1 / 15(=1.5) / 2
+    flow_control: none        # none / hardware / software
+    reconnect_interval: 2.0
+
+    # ---------------- 帧信封 ----------------
+    # [head1][head2][len?][seq?][payload][crc][end?]
+    frame:
+      seq: true
+      len: true               # 变长 payload 必须打开
+      order: len_seq
+      tx_end: 0               # 发送帧尾，0=不加
+      rx_end: 0               # 接收帧尾，0=不要求
+
+    # ---------------- 线程 ----------------
+    threads:
+      executor: 3
+      io: 2
+      tx: true
+
+    # ---------------- 发送队列 ----------------
+    tx_queue_size: 200
+    tx_qos_depth: 100
+    drop_policy: drop_oldest
+
+    # ---------------- 接收帧头表 ----------------
+    # length 省略或写 0 = 变长（用帧里的长度字节）
+    # crc_type: 0 无 / 1 CRC8-ATM / 2 CRC16-MODBUS / 3 CRC8-Dallas
+    # crc_range: all / payload
+    rx:
+      demo_state:
+        head1: 192
+        head2: 208
+        length: 0
+        crc_type: 2
+        crc_range: all

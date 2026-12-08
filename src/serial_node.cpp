@@ -1,20 +1,14 @@
 // =============================================================================
-// usart_node.cpp  ——  统一串口通讯框架节点
+// serial_node.cpp  ——  串口层（只做帧 <-> 字节，不懂任何业务话题）
 //
-// 每个包自带帧头，帧头即包类型标识：
+//   /message_tx  (MessageTx)  ──> 组帧 ──> 串口
+//   /message_rx  (MessageRx)  <── 拆帧 <── 串口
 //
-//   帧: [head1][head2][seq][payload(length)][crc16]
+// 帧信封、CRC、序列号、线程、队列、重连、统计都在这里。
+// 业务话题的连接由 pack_node 负责。
 //
-// 加/删/改一个通讯包 = 只改 YAML：
-//   packets:
-//     tx:
-//       cmd_a: {head1: 171, head2: 186, length: 4, topic: /cmd_a}
-//     rx:
-//       state_a: {head1: 192, head2: 208, length: 4, topic: /state_a}
-//
-// 线程：
-//   ROS 回调（入队） → TX 线程（互斥锁 + 队列，保证顺序）
-//   串口 → ASIO 线程 → 拆帧 → 按帧头分发到各 rx 话题
+// payload 长度自动：TX 用 MessageTx.payload 的实际长度；RX 若配置为变长
+// （长度 0）则用帧里的 len 字节，否则用配置的定长。
 // =============================================================================
 
 #include <algorithm>
@@ -33,47 +27,22 @@
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
-#include <std_msgs/msg/u_int8_multi_array.hpp>
 
 #include "io_context/io_context.hpp"
 #include "serial_driver/serial_driver.hpp"
 
+#include "ros2_universal_serial/msg/message_rx.hpp"
+#include "ros2_universal_serial/msg/message_tx.hpp"
 #include "ros2_universal_serial/msg/serial_status.hpp"
 #include "ros2_universal_serial/usart.hpp"
 
-using Bytes = std_msgs::msg::UInt8MultiArray;
+using MessageTx = ros2_universal_serial::msg::MessageTx;
+using MessageRx = ros2_universal_serial::msg::MessageRx;
 using Status = ros2_universal_serial::msg::SerialStatus;
 
 namespace
 {
 enum class DropPolicy {kDropOldest, kBlock, kError};
-
-struct TxPacket
-{
-  std::string name;
-  usart::Header head;
-  uint8_t length{0};
-  uint8_t crc_type{2};
-  uint8_t crc_range{0};
-  bool big_endian{false};
-  uint8_t field_width{0};
-  std::string topic;
-  uint8_t seq{0};
-  rclcpp::Subscription<Bytes>::SharedPtr sub;
-};
-
-struct RxPacket
-{
-  std::string name;
-  usart::Header head;
-  uint8_t length{0};
-  uint8_t crc_type{2};
-  uint8_t crc_range{0};
-  bool big_endian{false};
-  uint8_t field_width{0};
-  std::string topic;
-  rclcpp::Publisher<Bytes>::SharedPtr pub;
-};
 
 std::vector<std::string> split_dot(const std::string & s)
 {
@@ -87,11 +56,11 @@ std::vector<std::string> split_dot(const std::string & s)
 }
 }  // namespace
 
-class UsartNode : public rclcpp::Node
+class SerialNode : public rclcpp::Node
 {
 public:
-  explicit UsartNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
-  : rclcpp::Node("usart_node", options)
+  explicit SerialNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
+  : rclcpp::Node("serial_node", options)
   {
     // ---------------- 串口 ----------------
     port_name_ = get_parameter_or<std::string>("port", "/dev/ttyUSB0");
@@ -99,59 +68,63 @@ public:
     const auto parity = get_parameter_or<std::string>("parity", "none");
     const auto stop_bits = get_parameter_or<int>("stop_bits", 1);
     const auto flow = get_parameter_or<std::string>("flow_control", "none");
-
     reconnect_interval_ = get_parameter_or<double>("reconnect_interval", 2.0);
+
+    // ---------------- 帧信封 ----------------
+    env_.has_seq = get_parameter_or<bool>("frame.seq", true);
+    env_.has_len = get_parameter_or<bool>("frame.len", true);
+    const auto order = get_parameter_or<std::string>("frame.order", "len_seq");
+    env_.len_first = (order == "len_seq" || order == "len,seq");
+    env_.end_byte = static_cast<uint8_t>(
+      get_parameter_or<int>("frame.tx_end", 0) & 0xFF);
+
+    // ---------------- 队列 / 线程 ----------------
     max_queue_ = static_cast<size_t>(get_parameter_or<int>("tx_queue_size", 200));
-    const size_t qos_depth =
-      static_cast<size_t>(get_parameter_or<int>("tx_qos_depth", 100));
-
+    const size_t qos_depth = static_cast<size_t>(
+      get_parameter_or<int>("tx_qos_depth", 100));
     const auto policy = get_parameter_or<std::string>("drop_policy", "drop_oldest");
-    // ---- 帧信封配置 ----
-    tx_env_.has_seq = get_parameter_or<bool>("frame.seq", true);
-    tx_env_.has_len = get_parameter_or<bool>("frame.len", false);
-    const auto order = get_parameter_or<std::string>("frame.order", "seq_len");
-    tx_env_.len_first = (order == "len_seq" || order == "len,seq" || order == "len_seq");
-    const int tx_end = get_parameter_or<int>("frame.tx_end", 0);
-    const int rx_end = get_parameter_or<int>("frame.rx_end", 0);
-    tx_env_.end_byte = static_cast<uint8_t>(tx_end & 0xFF);
-    rx_env_ = tx_env_;
-    rx_env_.end_byte = static_cast<uint8_t>(rx_end & 0xFF);
-
     if (policy == "block") {drop_policy_ = DropPolicy::kBlock;}
     else if (policy == "error") {drop_policy_ = DropPolicy::kError;}
 
-    // ---------------- 线程配置 ----------------
-    io_threads_ = std::max(1, static_cast<int>(
+    const int io_threads = std::max(1, static_cast<int>(
       get_parameter_or<int>("threads.io", 2)));
     use_tx_thread_ = get_parameter_or<bool>("threads.tx", true);
-    (void)get_parameter_or<int>("threads.executor", 3);   // main 里读
+    (void)get_parameter_or<int>("threads.executor", 3);
 
+    // ---------------- 串口对象 ----------------
     ctx_ = std::make_unique<drivers::common::IoContext>(
-      static_cast<size_t>(io_threads_));
+      static_cast<size_t>(io_threads));
     drv_ = std::make_unique<drivers::serial_driver::SerialDriver>(*ctx_);
 
     drivers::serial_driver::SerialPortConfig cfg(
       static_cast<uint32_t>(baud_), to_flow(flow), to_parity(parity), to_stop(stop_bits));
     drv_->init_port(port_name_, cfg);
 
+    // ---------------- 话题 ----------------
     status_pub_ = create_publisher<Status>("serial_status", 10);
+    rx_pub_ = create_publisher<MessageRx>("message_rx", 100);
 
-    // ---------------- 包表 ----------------
     tx_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-    load_packets(qos_depth);
+    rclcpp::SubscriptionOptions tx_opts;
+    tx_opts.callback_group = tx_cb_group_;
+    rclcpp::QoS tx_qos{rclcpp::KeepLast(qos_depth)};
+    tx_qos.reliable();
+    tx_sub_ = create_subscription<MessageTx>(
+      "message_tx", tx_qos,
+      [this](MessageTx::SharedPtr m) {on_tx_msg(*m);}, tx_opts);
+
+    load_rx();
 
     // ---------------- 线程 ----------------
     running_.store(true);
     if (use_tx_thread_) {
       tx_thread_ = std::thread([this]() {tx_loop();});
     } else if (drop_policy_ == DropPolicy::kBlock) {
-      RCLCPP_WARN(
-        get_logger(),
-        "threads.tx=false 时 block 策略无意义（写操作就在回调里），已按 drop_oldest 处理");
+      RCLCPP_WARN(get_logger(), "threads.tx=false 时 block 策略无意义，降级为 drop_oldest");
       drop_policy_ = DropPolicy::kDropOldest;
     }
 
-    // ---------------- 串口打开 ----------------
+    // ---------------- 打开 ----------------
     last_attempt_ = std::chrono::steady_clock::now() -
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
       std::chrono::duration<double>(reconnect_interval_));
@@ -159,13 +132,12 @@ public:
     watchdog_ = create_wall_timer(
       std::chrono::milliseconds(500), [this]() {try_open();});
 
-    // ---------------- 统计 ----------------
     last_stat_ = std::chrono::steady_clock::now();
     stat_timer_ = create_wall_timer(
       std::chrono::milliseconds(1000), [this]() {publish_stats();});
   }
 
-  ~UsartNode() override
+  ~SerialNode() override
   {
     running_.store(false);
     cv_.notify_all();
@@ -175,7 +147,7 @@ public:
   }
 
 private:
-  // ========================= 串口参数映射 =========================
+  // ========================= 参数映射 =========================
   static drivers::serial_driver::Parity to_parity(const std::string & s)
   {
     using P = drivers::serial_driver::Parity;
@@ -198,7 +170,6 @@ private:
     return F::NONE;
   }
 
-  // ========================= 配置解析 =========================
   bool field_u8(const std::map<std::string, rclcpp::Parameter> & f,
     const std::string & key, uint8_t & out, const std::string & who)
   {
@@ -211,8 +182,7 @@ private:
     }
     const int64_t v = it->second.as_int();
     if (v < 0 || v > 255) {
-      RCLCPP_ERROR(
-        get_logger(), "%s.%s=%ld 超出 0~255", who.c_str(), key.c_str(),
+      RCLCPP_ERROR(get_logger(), "%s.%s=%ld 超出 0~255", who.c_str(), key.c_str(),
         static_cast<long>(v));
       return false;
     }
@@ -220,219 +190,93 @@ private:
     return true;
   }
 
-  static bool field_bool(const std::map<std::string, rclcpp::Parameter> & f,
-    const std::string & key, const std::string & /*who*/)
+  // ========================= 接收包表 =========================
+  void load_rx()
   {
-    auto it = f.find(key);
-    if (it == f.end() ||
-      it->second.get_type() != rclcpp::ParameterType::PARAMETER_BOOL)
-    {
-      return false;             // 没配就当作小端（不转换）
-    }
-    return it->second.as_bool();
-  }
+    env_rx_ = env_;
+    env_rx_.end_byte = static_cast<uint8_t>(
+      get_parameter_or<int>("frame.rx_end", 0) & 0xFF);
 
-  static std::string field_str_opt(
-    const std::map<std::string, rclcpp::Parameter> & f,
-    const std::string & key, const std::string & def)
-  {
-    auto it = f.find(key);
-    if (it == f.end() ||
-      it->second.get_type() != rclcpp::ParameterType::PARAMETER_STRING)
-    {
-      return def;
-    }
-    return it->second.as_string();
-  }
-
-  bool field_str(const std::map<std::string, rclcpp::Parameter> & f,
-    const std::string & key, std::string & out, const std::string & who)
-  {
-    auto it = f.find(key);
-    if (it == f.end() ||
-      it->second.get_type() != rclcpp::ParameterType::PARAMETER_STRING)
-    {
-      RCLCPP_ERROR(get_logger(), "%s 缺少字符串字段 %s，跳过", who.c_str(), key.c_str());
-      return false;
-    }
-    out = it->second.as_string();
-    return !out.empty();
-  }
-
-  void load_packets(size_t qos_depth)
-  {
-    const auto res = list_parameters({"packets"}, 10);
+    const auto res = list_parameters({"rx"}, 10);
     std::map<std::string, std::map<std::string, rclcpp::Parameter>> groups;
     for (const auto & name : res.names) {
-      auto p = split_dot(name);            // packets.tx.cmd_a.head1
-      if (p.size() != 4 || p[0] != "packets") {continue;}
-      groups[p[1] + "." + p[2]][p[3]] = get_parameter(name);
+      auto p = split_dot(name);            // rx.<name>.<field>
+      if (p.size() != 3 || p[0] != "rx") {continue;}
+      groups[p[1]][p[2]] = get_parameter(name);
     }
 
-    rclcpp::QoS tx_qos{rclcpp::KeepLast(qos_depth)};
-    tx_qos.reliable();
-    rclcpp::SubscriptionOptions tx_opts;
-    tx_opts.callback_group = tx_cb_group_;
-
-    std::map<usart::Header, std::string> used_heads;
-    std::map<usart::Header, usart::PacketSpec> rx_len;
-
-    for (auto & [full, fields] : groups) {
-      auto p = split_dot(full);
-      const std::string dir = p[0];
-      const std::string who = "packets." + full;
-      uint8_t h1 = 0, h2 = 0, len = 0, crc_type = 2, crc_range = 0;
-      bool big_endian = false;
-      uint8_t field_width = 0;
-      std::string topic;
-
-      if (!field_u8(fields, "head1", h1, who)) {continue;}
-      if (!field_u8(fields, "head2", h2, who)) {continue;}
-      if (!field_u8(fields, "length", len, who)) {continue;}
-      if (len > usart::kMaxPayload) {
-        RCLCPP_ERROR(get_logger(), "%s.length=%u 超过上限", who.c_str(), len);
-        continue;
+    std::map<usart::Header, usart::PacketSpec> specs;
+    for (auto & [name, f] : groups) {
+      const std::string who = "rx." + name;
+      uint8_t h1 = 0, h2 = 0, len = 0, ct = 2, cr = 0;
+      if (!field_u8(f, "head1", h1, who)) {continue;}
+      if (!field_u8(f, "head2", h2, who)) {continue;}
+      // length 省略或 0 = 变长
+      auto it_len = f.find("length");
+      if (it_len != f.end() &&
+        it_len->second.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER)
+      {
+        len = static_cast<uint8_t>(it_len->second.as_int());
       }
-      if (!field_u8(fields, "crc_type", crc_type, who)) {continue;}
-      if (crc_type > 3) {
+      if (len == 0 && !env_.has_len) {
         RCLCPP_ERROR(
-          get_logger(), "%s.crc_type=%u 只支持 0/1/2/3 "
-          "(0=无 1=CRC8/ATM 2=CRC16/MODBUS 3=CRC8/Dallas)", who.c_str(), crc_type);
+          get_logger(), "%s.length=0（变长）要求 frame.len=true，已跳过", who.c_str());
         continue;
       }
-      const auto range_str = field_str_opt(fields, "crc_range", "all");
-      if (range_str == "payload") {
-        crc_range = 1;
-      } else if (range_str != "all" && !range_str.empty()) {
-        RCLCPP_ERROR(
-          get_logger(), "%s.crc_range=%s 只支持 all / payload", who.c_str(),
-          range_str.c_str());
-        continue;
+      if (!field_u8(f, "crc_type", ct, who)) {ct = 2;}
+      auto it_cr = f.find("crc_range");
+      if (it_cr != f.end() &&
+        it_cr->second.get_type() == rclcpp::ParameterType::PARAMETER_STRING &&
+        it_cr->second.as_string() == "payload")
+      {
+        cr = 1;
       }
-      big_endian = field_bool(fields, "big_endian", who);
-      if (big_endian) {
-        if (!field_u8(fields, "field_width", field_width, who)) {continue;}
-        if (field_width == 0 || (len % field_width) != 0) {
-          RCLCPP_ERROR(
-            get_logger(), "%s: length=%u 不能被 field_width=%u 整除，跳过",
-            who.c_str(), len, field_width);
-          continue;
-        }
-      }
-      if (!field_str(fields, "topic", topic, who)) {continue;}
-
-      const usart::Header h{h1, h2};
-      if (used_heads.count(h)) {
-        RCLCPP_ERROR(
-          get_logger(), "%s 的帧头 %02X %02X 与 %s 重复，跳过",
-          who.c_str(), h1, h2, used_heads[h].c_str());
-        continue;
-      }
-      used_heads[h] = who;
-
-      if (dir == "tx") {
-        const size_t idx = tx_packets_.size();
-        TxPacket pk;
-        pk.name = p[1];
-        pk.head = h;
-        pk.length = len;
-        pk.crc_type = crc_type;
-        pk.crc_range = crc_range;
-        pk.big_endian = big_endian;
-        pk.field_width = field_width;
-        pk.topic = topic;
-        pk.sub = create_subscription<Bytes>(
-          topic, tx_qos,
-          [this, idx](Bytes::SharedPtr msg) {on_business_msg(msg, idx);},
-          tx_opts);
-        tx_packets_.push_back(std::move(pk));
-      } else if (dir == "rx") {
-        RxPacket pk;
-        pk.name = p[1];
-        pk.head = h;
-        pk.length = len;
-        pk.crc_type = crc_type;
-        pk.crc_range = crc_range;
-        pk.big_endian = big_endian;
-        pk.field_width = field_width;
-        pk.topic = topic;
-        pk.pub = create_publisher<Bytes>(topic, 10);
-        rx_packets_.push_back(std::move(pk));
-        rx_len[h] = usart::PacketSpec{len, crc_type, crc_range};
-      } else {
-        RCLCPP_ERROR(get_logger(), "%s 方向 %s 无效", who.c_str(), dir.c_str());
-      }
+      specs[{h1, h2}] = usart::PacketSpec{len, ct, cr};
     }
 
-    // 建完成后才能取地址（避免 vector 扩容导致指针失效）
-    for (auto & p : rx_packets_) {
-      rx_by_head_[p.head] = &p;
-    }
-    parser_.set_packets(rx_len);
-    parser_.set_envelope(rx_env_);
+    parser_.set_packets(specs);
+    parser_.set_envelope(env_rx_);
 
     RCLCPP_INFO(
-      get_logger(), "usart_node 启动: %zu 个 TX 包, %zu 个 RX 包 | "
-      "线程: io=%d tx=%s | 信封: seq=%s len=%s order=%s tx_end=0x%02X rx_end=0x%02X",
-      tx_packets_.size(), rx_packets_.size(), io_threads_,
-      use_tx_thread_ ? "独立" : "回调内",
-      tx_env_.has_seq ? "有" : "无", tx_env_.has_len ? "有" : "无",
-      tx_env_.len_first ? "len,seq" : "seq,len",
-      tx_env_.end_byte, rx_env_.end_byte);
-    for (const auto & p : tx_packets_) {
+      get_logger(), "serial_node 启动: %zu 个 RX 帧头 | 信封: seq=%s len=%s order=%s "
+      "tx_end=0x%02X rx_end=0x%02X | 线程: io=%d tx=%s",
+      specs.size(), env_.has_seq ? "有" : "无", env_.has_len ? "有" : "无",
+      env_.len_first ? "len,seq" : "seq,len", env_.end_byte, env_rx_.end_byte,
+      static_cast<int>(get_parameter_or<int>("threads.io", 2)),
+      use_tx_thread_ ? "独立" : "回调内");
+    for (const auto & [h, spec] : specs) {
       RCLCPP_INFO(
-        get_logger(), "  TX %02X %02X len=%-3d crc=%d %s %-10s -> %s",
-        static_cast<int>(p.head.first), static_cast<int>(p.head.second),
-        static_cast<int>(p.length), static_cast<int>(p.crc_type),
-        p.big_endian ? "大端" : "小端", p.name.c_str(), p.topic.c_str());
-    }
-    for (const auto & p : rx_packets_) {
-      RCLCPP_INFO(
-        get_logger(), "  RX %02X %02X len=%-3d crc=%d %s %-10s -> %s",
-        static_cast<int>(p.head.first), static_cast<int>(p.head.second),
-        static_cast<int>(p.length), static_cast<int>(p.crc_type),
-        p.big_endian ? "大端" : "小端", p.name.c_str(), p.topic.c_str());
+        get_logger(), "  RX %02X %02X len=%s crc=%d range=%s",
+        h.first, h.second, spec.length == 0 ? "变长" : std::to_string(spec.length).c_str(),
+        spec.crc_type, spec.crc_range ? "payload" : "all");
     }
   }
 
   // ========================= 发送 =========================
-  void on_business_msg(const Bytes::SharedPtr msg, size_t idx)
+  void on_tx_msg(const MessageTx & m)
   {
-    if (idx >= tx_packets_.size()) {return;}
-    TxPacket & pk = tx_packets_[idx];
-
-    std::vector<uint8_t> payload(pk.length, 0);
-    const size_t n = std::min(msg->data.size(), static_cast<size_t>(pk.length));
-    std::copy(msg->data.begin(), msg->data.begin() + static_cast<long>(n),
-      payload.begin());
-
-    if (msg->data.size() != pk.length) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000,
-        "包 %s 期望 %u 字节，实际 %zu（已截断/补零）",
-        pk.name.c_str(), pk.length, msg->data.size());
+    if (m.payload.size() > usart::kMaxPayload) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 2000, "payload %zu 超过上限 %zu，丢弃",
+        m.payload.size(), usart::kMaxPayload);
+      return;
     }
-
-    if (pk.big_endian) {
-      usart::swap_field_endian(payload, pk.field_width);
-    }
-
     usart::Frame f;
-    f.head1 = pk.head.first;
-    f.head2 = pk.head.second;
-    f.seq = pk.seq++;
-    f.crc_type = pk.crc_type;
-    f.crc_range = pk.crc_range;
-    f.payload = std::move(payload);
+    f.head1 = m.head1;
+    f.head2 = m.head2;
+    f.seq = next_seq({m.head1, m.head2});
+    f.crc_type = m.crc_type;
+    f.crc_range = m.crc_range;
+    f.payload = m.payload;
     enqueue(std::move(f));
   }
 
+  uint8_t next_seq(usart::Header h) {return seq_of_[h]++;}
+
   void enqueue(usart::Frame f)
   {
-    if (!use_tx_thread_) {
-      write_frame(f);            // 无 TX 线程：在回调线程里直接写
-      return;
-    }
+    if (!use_tx_thread_) {write_frame(f); return;}
+
     {
       std::unique_lock<std::mutex> lk(mtx_);
       if (drop_policy_ == DropPolicy::kBlock) {
@@ -442,8 +286,7 @@ private:
       } else if (queue_.size() >= max_queue_) {
         if (drop_policy_ == DropPolicy::kError) {
           ++rejected_;
-          RCLCPP_ERROR_THROTTLE(
-            get_logger(), *get_clock(), 2000, "发送队列满，拒绝本帧");
+          RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "队列满，拒绝");
           return;
         }
         queue_.pop_front();
@@ -474,12 +317,11 @@ private:
   {
     if (!drv_->port()->is_open()) {return;}
     auto bytes = usart::encode_frame(
-      f.head1, f.head2, f.seq, f.payload, f.crc_type, f.crc_range, tx_env_);
+      f.head1, f.head2, f.seq, f.payload, f.crc_type, f.crc_range, env_);
+
     size_t off = 0;
     while (off < bytes.size()) {
-      if (!running_.load()) {
-        return;                 // 退出中：不再重试，避免 join 卡死
-      }
+      if (!running_.load()) {return;}
       std::vector<uint8_t> chunk(bytes.begin() + static_cast<long>(off), bytes.end());
       size_t n = 0;
       try {
@@ -526,11 +368,6 @@ private:
     }
     RCLCPP_INFO(get_logger(), "串口已打开: %s @ %d", port_name_.c_str(), baud_);
     parser_.reset();
-    arm_receive();
-  }
-
-  void arm_receive()
-  {
     drv_->port()->async_receive(
       [this](std::vector<uint8_t> & buf, const size_t & n) {on_rx(buf, n);});
   }
@@ -542,18 +379,16 @@ private:
     auto r = parser_.feed(buf.data(), n);
     rx_crc_errors_ += r.crc_errors;
     rx_seq_gaps_ += r.seq_gaps;
-    rx_unknown_ += r.unknown_head;
+    rx_bad_ += r.len_mismatch + r.bad_tail;
 
     for (const auto & f : r.frames) {
       ++rx_frames_;
-      auto it = rx_by_head_.find(header_of(f));
-      if (it == rx_by_head_.end() || it->second == nullptr) {continue;}
-      Bytes out;
-      out.data = f.payload;
-      if (it->second->big_endian) {
-        usart::swap_field_endian(out.data, it->second->field_width);
-      }
-      it->second->pub->publish(out);
+      MessageRx out;
+      out.head1 = f.head1;
+      out.head2 = f.head2;
+      out.seq = f.seq;
+      out.payload = f.payload;
+      rx_pub_->publish(out);
     }
   }
 
@@ -597,13 +432,13 @@ private:
       RCLCPP_INFO(
         get_logger(),
         "TX %u 帧/s (累计 %lu 丢 %lu 拒 %lu 队列 %zu) | "
-        "RX %u 帧/s (累计 %lu CRC错 %lu 序号缺口 %lu 未知字节 %lu)",
+        "RX %u 帧/s (累计 %lu CRC错 %lu 序号缺口 %lu 坏帧 %lu)",
         tx_rate, static_cast<unsigned long>(tf),
         static_cast<unsigned long>(dropped), static_cast<unsigned long>(rejected),
         queue_depth(), rx_rate, static_cast<unsigned long>(rf),
         static_cast<unsigned long>(rx_crc_errors_.load()),
         static_cast<unsigned long>(rx_seq_gaps_.load()),
-        static_cast<unsigned long>(rx_unknown_.load()));
+        static_cast<unsigned long>(rx_bad_.load()));
     }
   }
 
@@ -617,12 +452,13 @@ private:
   std::unique_ptr<drivers::common::IoContext> ctx_;
   std::unique_ptr<drivers::serial_driver::SerialDriver> drv_;
   usart::Parser parser_;
+  usart::Envelope env_{};
+  usart::Envelope env_rx_{};
+  std::map<usart::Header, uint8_t> seq_of_;
 
-  std::vector<TxPacket> tx_packets_;
-  std::vector<RxPacket> rx_packets_;
-  std::map<usart::Header, const RxPacket *> rx_by_head_;
-
+  rclcpp::Publisher<MessageRx>::SharedPtr rx_pub_;
   rclcpp::Publisher<Status>::SharedPtr status_pub_;
+  rclcpp::Subscription<MessageTx>::SharedPtr tx_sub_;
   rclcpp::TimerBase::SharedPtr watchdog_;
   rclcpp::TimerBase::SharedPtr stat_timer_;
   rclcpp::CallbackGroup::SharedPtr tx_cb_group_;
@@ -630,7 +466,6 @@ private:
   std::thread tx_thread_;
   std::atomic<bool> running_{false};
   bool use_tx_thread_{true};
-  int io_threads_{2};
   std::mutex mtx_;
   std::condition_variable cv_;
   std::condition_variable space_cv_;
@@ -638,7 +473,7 @@ private:
 
   std::atomic<uint64_t> tx_frames_{0}, dropped_{0}, rejected_{0}, would_block_{0};
   std::atomic<uint64_t> rx_frames_{0}, rx_crc_errors_{0}, rx_bytes_{0},
-    rx_seq_gaps_{0}, rx_unknown_{0};
+    rx_seq_gaps_{0}, rx_bad_{0};
   uint64_t last_tx_frames_{0}, last_rx_frames_{0};
   std::chrono::steady_clock::time_point last_stat_{}, last_attempt_{};
 
@@ -646,8 +481,6 @@ private:
   int baud_{115200};
   size_t max_queue_{200};
   DropPolicy drop_policy_{DropPolicy::kDropOldest};
-  usart::Envelope tx_env_{};
-  usart::Envelope rx_env_{};
   double reconnect_interval_{2.0};
 };
 
@@ -657,12 +490,10 @@ int main(int argc, char ** argv)
   rclcpp::NodeOptions options;
   options.automatically_declare_parameters_from_overrides(true);
 
-  auto node = std::make_shared<UsartNode>(options);
-
+  auto node = std::make_shared<SerialNode>(options);
   const int exec_threads = node->get_parameter_or<int>("threads.executor", 3);
 
   if (exec_threads <= 1) {
-    // 单线程执行器：行为接近原版 serial_driver_node
     rclcpp::spin(node);
   } else {
     rclcpp::executors::MultiThreadedExecutor executor(

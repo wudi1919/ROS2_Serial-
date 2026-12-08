@@ -4,6 +4,8 @@
 // 设计：每个「包」自带一套帧头，帧头即包类型标识；长度不在帧里，
 //       由收发双方按「帧头 -> 长度」映射得知（配置驱动）。
 //
+//   每个包的 payload 可以定长，也可以变长（变长需要帧里带 len 字节）。
+//
 //   帧信封可配置（见 Envelope）：
 //
 //   ┌───────┬───────┬─────────┬───────────────┬──────────┬────────┐
@@ -65,6 +67,8 @@ struct Envelope
 // 一个包的静态描述：payload 长度 + 校验类型
 struct PacketSpec
 {
+  // 0 = 变长（用帧里的 len 字节，要求 envelope.has_len = true）
+  // >0 = 定长
   uint8_t length{0};
   uint8_t crc_type{2};      // 0 无 / 1 CRC8/ATM / 2 CRC16/MODBUS / 3 CRC8/Dallas
   uint8_t crc_range{0};     // 0 = 覆盖 head..payload（整帧）
@@ -220,7 +224,7 @@ public:
       }
 
       const PacketSpec & spec = it->second;
-      const size_t plen = spec.length;
+      size_t plen = spec.length;
       const uint8_t ct = spec.crc_type;
       const size_t clen = crc_len_of(ct);
 
@@ -240,7 +244,20 @@ public:
       if (env_.has_seq) {if (!take(seq)) {break;}}
       if (env_.has_len && !env_.len_first) {if (!take(len_byte)) {break;}}
 
-      if (env_.has_len && len_byte != plen) {
+      if (spec.length == 0) {
+        // 变长：用帧里的长度字节
+        if (!env_.has_len) {
+          ++r.len_mismatch;      // 配置错误：变长但帧里没有长度字节
+          ++i;
+          continue;
+        }
+        plen = len_byte;
+        if (plen > kMaxPayload) {
+          ++r.len_mismatch;
+          ++i;
+          continue;
+        }
+      } else if (env_.has_len && len_byte != plen) {
         ++r.len_mismatch;
         ++i;
         continue;

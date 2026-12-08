@@ -1,0 +1,27 @@
+# =============================================================================
+# pack_node 配置：业务话题 <-> 帧头
+#
+# 只负责"话题 <-> payload"，不知道串口和帧格式。
+# payload 长度由话题消息的实际字节数决定，不写死。
+# =============================================================================
+
+/pack_node:
+  ros__parameters:
+    tx_qos_depth: 100
+
+    packets:
+      # ROS 话题 -> /message_tx
+      tx:
+        demo_cmd:
+          head1: 171          # 0xAB
+          head2: 186          # 0xBA
+          crc_type: 2         # 0 无 / 1 CRC8-ATM / 2 CRC16-MODBUS / 3 CRC8-Dallas
+          crc_range: all      # all / payload
+          topic: /demo_cmd
+
+      # /message_rx -> ROS 话题
+      rx:
+        demo_state:
+          head1: 192          # 0xC0
+          head2: 208          # 0xD0
+          topic: /demo_state
